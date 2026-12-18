@@ -11,7 +11,7 @@
 
 use crate::constraints::{Constraints, Rules};
 use crate::core::{Metric, compute_color, delta_lines, difference_full, difference_partial, draw_lines, score_of};
-use crate::gpu::{Gpu, GpuCand, GpuDesc, GpuSpan, SLOTS};
+use crate::gpu::{Gpu, GpuCand, GpuDesc, GpuSpan, SLOTS, SearchJob};
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use crate::raster::Scratch;
@@ -53,6 +53,9 @@ pub struct SearchConfig {
     pub k: usize,
     /// Draw candidates on the GPU where the shape kind allows it.
     pub gpu_draw: bool,
+    /// Run the whole search on the GPU where the shape kind allows it
+    /// (`Model::search_gpu`). Needs `gpu_draw`; off while `check` is on.
+    pub gpu_search: bool,
     /// Also score every batch exactly on the CPU and compare.
     pub check: bool,
     /// How gaps are counted. Fixed when the model is made (the GPU
@@ -80,6 +83,30 @@ struct Part {
     /// CPU seconds: make, draw, pack.
     tm: [f64; 3],
 }
+
+/// Self-check of the GPU search: for each shape it found, the error change
+/// the GPU expected against the exact one from `Model::add`.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct SearchCheck {
+    /// Shapes of the exact kinds (1 to 5).
+    pub shapes: usize,
+    /// Shapes of the exact kinds whose expected and exact error change
+    /// differ at all. Always a bug.
+    pub differ: usize,
+    pub max_abs_diff: i64,
+    /// Shapes of kinds 6 to 8 (curves, rotated ellipses, polygons), whose
+    /// GPU drawing is close to the CPU's but not exact.
+    pub near_shapes: usize,
+    /// Largest |expected - exact| / |exact| of those.
+    pub near_max_rel: f64,
+}
+
+/// Hill-climb rounds in the first GPU search job of a step, and in each
+/// job after it. Rounds after every chain has stopped cost little.
+/// Measured on monalisa, 2000 triangles: 12 + 4 was fastest (8 + 4, 10 + 3
+/// and 16 + 4 were within 2 %; 4 + 2 was 13 % slower).
+const GPU_ROUNDS_FIRST: usize = 12;
+const GPU_ROUNDS_MORE: usize = 4;
 
 /// `-check` results: GPU error change compared with the exact CPU one.
 #[derive(Default, Clone, Copy, Debug)]
@@ -359,6 +386,7 @@ pub struct Model {
     rules: Option<Rules>,
     pub times: Timings,
     pub check: CheckStats,
+    pub search_check: SearchCheck,
     check_pending: [Option<(Vec<i64>, Vec<usize>)>; SLOTS],
     /// GPU drawing is used for the current step.
     gpu_draw_now: bool,
@@ -374,6 +402,18 @@ pub struct Model {
     /// after `marks_every` shapes, the next after twice as many, and so on.
     marks: Vec<Pixmap>,
     marks_every: usize,
+}
+
+/// Video "reuse" mode: the share of its last gain that a reused shape must
+/// still give to stay (see `Model::reuse_shapes`).
+pub const KEEP_SHARE: f64 = 0.5;
+/// Video "reuse" mode with nudging: a shape stops moving after this many
+/// tries in a row without a gain.
+const NUDGE_AGE: usize = 30;
+
+/// Place in the shape list of try `i` of a `reuse_pass` (it must have stayed).
+fn kept_at(gains: &[Option<i64>], i: usize) -> usize {
+    gains[..i].iter().filter(|g| g.is_some()).count()
 }
 
 impl Model {
@@ -410,6 +450,7 @@ impl Model {
             rules: None,
             times: Timings::default(),
             check: CheckStats::default(),
+            search_check: SearchCheck::default(),
             check_pending: Default::default(),
             gpu_draw_now: false,
             joined: false,
@@ -449,7 +490,13 @@ impl Model {
     /// Change the search tuning between steps. The `check` and `gpu_draw`
     /// fields are kept as they are.
     pub fn set_search(&mut self, cfg: SearchConfig) {
-        self.cfg = SearchConfig { check: self.cfg.check, gpu_draw: self.cfg.gpu_draw, metric: self.cfg.metric, ..cfg };
+        self.cfg = SearchConfig {
+            check: self.cfg.check,
+            gpu_draw: self.cfg.gpu_draw,
+            gpu_search: self.cfg.gpu_search,
+            metric: self.cfg.metric,
+            ..cfg
+        };
     }
 
     /// Set the creative rules for the shapes found from now on.
@@ -521,6 +568,91 @@ impl Model {
         self.total = difference_full(self.cfg.metric, &self.target, &self.current);
         self.score = score_of(self.cfg.metric, self.total, w, h);
         self.gpu.set_current(&self.current);
+    }
+
+    /// Video "reuse" mode, right after `set_target`: try the previous
+    /// frame's shapes again on this frame, in their old layer order, each
+    /// with a new best color. A shape stays only when it lowers the score
+    /// by at least `KEEP_SHARE` of what it lowered it by on the last frame
+    /// (`scores` are that frame's scores; the first shape only has to lower
+    /// it). So shapes that the motion has made weak make room for new ones.
+    /// At most `limit` shapes stay: when more would, the ones that help
+    /// least are left out and the rest are tried again. Uses the exact CPU
+    /// code and uploads the canvas once. Returns how many shapes stayed.
+    ///
+    /// With `nudge`, each shape first tries small random moves (as in the
+    /// hill climb, on the CPU) so that it follows the motion. `alpha` is
+    /// the alpha setting (0 = the moves may change it too).
+    pub fn reuse_shapes(&mut self, shapes: &[Shape], colors: &[[u8; 4]], scores: &[f64], limit: usize, nudge: bool, alpha: i32) -> usize {
+        let start = (self.current.clone(), self.canvas.clone(), self.total);
+        let need = |i: usize| if i == 0 || i >= scores.len() { 0.0 } else { (scores[i - 1] - scores[i]).max(0.0) * KEEP_SHARE };
+        let mut tries: Vec<(Shape, i32, f64)> = shapes.iter().zip(colors).enumerate().map(|(i, (s, c))| (*s, c[3].max(1) as i32, need(i))).collect();
+        let gains = self.reuse_pass(&tries, nudge, alpha == 0);
+        if self.shapes.len() > limit {
+            let mut best: Vec<usize> = (0..tries.len()).filter(|&i| gains[i].is_some()).collect();
+            best.sort_by_key(|&i| gains[i]);
+            best.truncate(limit);
+            best.sort_unstable();
+            // The nudged shapes. The second pass does not move them again.
+            tries = best.iter().map(|&i| (self.shapes[kept_at(&gains, i)], self.colors[kept_at(&gains, i)][3] as i32, tries[i].2)).collect();
+            (self.current, self.canvas, self.total) = start;
+            self.shapes.clear();
+            self.colors.clear();
+            self.scores.clear();
+            self.score = score_of(self.cfg.metric, self.total, self.w, self.h);
+            self.reuse_pass(&tries, false, alpha == 0);
+        }
+        self.gpu.set_current(&self.current);
+        self.shapes.len()
+    }
+
+    /// One pass of `reuse_shapes`: adds each shape that lowers the error
+    /// and returns its error change (None = left out).
+    fn reuse_pass(&mut self, tries: &[(Shape, i32, f64)], nudge: bool, mutate_alpha: bool) -> Vec<Option<i64>> {
+        let (w, h, m) = (self.w, self.h, self.cfg.metric);
+        let t = self.base_transform();
+        let mut gains = Vec::with_capacity(tries.len());
+        for &(shape, alpha, need) in tries {
+            let mut st = State { shape, alpha, mutate_alpha };
+            st.shape.rasterize(w, h, &mut self.scratch);
+            let mut d = delta_lines(m, &self.target, &self.current, w, &self.scratch.lines, alpha);
+            if nudge {
+                let rules = self.cons.resolve(w, h, self.shapes.len());
+                let mut age = 0;
+                while age < NUDGE_AGE {
+                    let mut c = st;
+                    c.do_move(w, h, &mut self.rng, rules.as_ref());
+                    c.shape.rasterize(w, h, &mut self.scratch);
+                    let dc = delta_lines(m, &self.target, &self.current, w, &self.scratch.lines, c.alpha);
+                    if dc < d {
+                        (st, d, age) = (c, dc, 0);
+                    } else {
+                        age += 1;
+                    }
+                }
+                st.shape.rasterize(w, h, &mut self.scratch);
+            }
+            let (shape, alpha) = (st.shape, st.alpha);
+            let lines = &self.scratch.lines;
+            let after = score_of(m, (self.total as i64 + d).max(0) as u64, w, h);
+            // A moving mask: a shape that is not in the allowed area any more
+            // is left out.
+            let outside = self.cons.mask.as_ref().is_some_and(|m| !shape.inside(m));
+            if outside || d >= 0 || self.score - after < need {
+                gains.push(None);
+                continue;
+            }
+            let color = compute_color(&self.target, &self.current, w, lines, alpha);
+            draw_lines(&mut self.current, w, color, lines);
+            self.total = (self.total as i64 + d).max(0) as u64;
+            self.score = score_of(m, self.total, w, h);
+            self.shapes.push(shape);
+            self.colors.push(color);
+            self.scores.push(self.score);
+            shape.draw(&mut self.canvas, &Self::paint(color), t);
+            gains.push(Some(d));
+        }
+        gains
     }
 
     /// Keep only the first `n` shapes. Starts again from the background
@@ -886,16 +1018,9 @@ impl Model {
         }
     }
 
-    /// Find and add one shape (plus `repeat` extra ones). Returns the number
-    /// of candidates scored.
-    pub fn step(&mut self, shape_type: i32, alpha: i32, repeat: usize) -> usize {
-        self.counter = 0;
-        self.rules = self.cons.resolve(self.w, self.h, self.shapes.len());
-        self.gpu_draw_now = self.cfg.gpu_draw && Shape::gpu_supported(shape_type);
-        // Curves (mode 6) cost much more CPU time per candidate than the
-        // other kinds, so they keep the older scheme: every batch is prepared
-        // on all threads while the GPU scores the batch before it.
-        self.joined = self.gpu_draw_now && shape_type != 6;
+    /// Random phase and hill climb on the CPU side: the CPU makes every
+    /// candidate and the GPU scores them. Returns the best state.
+    fn search_cpu(&mut self, shape_type: i32, alpha: i32) -> State {
         let (m, n) = (self.cfg.chains.max(1), self.cfg.random.max(1));
         self.climbing = false;
         let t0 = Instant::now();
@@ -914,12 +1039,87 @@ impl Model {
         let t0 = Instant::now();
         self.climb(&mut chains);
         self.times.climb.total += t0.elapsed().as_secs_f64();
-        let best = chains
+        chains
             .iter()
             .min_by(|a, b| a.energy.total_cmp(&b.energy))
             .map(|c| c.state)
-            .unwrap();
-        self.add(best);
+            .unwrap()
+    }
+
+    /// The whole search on the GPU (search.wgsl): the CPU sends a few jobs
+    /// and gets the chains back, and never sees a candidate. Returns the
+    /// best state and the error change the GPU expects from it. The time
+    /// counts as climb time; the GPU wait is all of it.
+    fn search_gpu(&mut self, shape_type: i32, alpha: i32) -> (State, i64) {
+        let (m, n, k, max_age) = (self.cfg.chains.max(1), self.cfg.random.max(1), self.cfg.k.max(1), self.cfg.age);
+        let t0 = Instant::now();
+        let job = SearchJob {
+            seed: self.rng.next_u64(),
+            mode: shape_type as u32,
+            alpha: alpha as u32,
+            chains: m as u32,
+            random: n as u32,
+            k: k as u32,
+            max_age: max_age as u32,
+        };
+        let rules = self.rules.as_ref();
+        let mut chains = self.gpu.search(&job, true, GPU_ROUNDS_FIRST, rules);
+        let mut jobs = 1;
+        while chains.iter().any(|c| (c.age as usize) < max_age) {
+            chains = self.gpu.search(&job, false, GPU_ROUNDS_MORE, rules);
+            jobs += 1;
+        }
+        // The first chain with the lowest energy, as in `search_cpu`.
+        let best = chains.iter().min_by_key(|c| c.energy()).unwrap();
+        let rounds: usize = chains.iter().map(|c| c.rounds as usize).sum();
+        let dt = t0.elapsed().as_secs_f64();
+        self.times.random.candidates += m * n;
+        self.times.random.batches += 1;
+        let ct = &mut self.times.climb;
+        ct.total += dt;
+        ct.wait += dt;
+        ct.candidates += rounds * k;
+        ct.batches += jobs;
+        self.counter += m * n + rounds * k;
+        let state = State { shape: Shape::from_gpu_search(&best.s), alpha: best.s[6], mutate_alpha: best.s[7] != 0 };
+        (state, best.energy())
+    }
+
+    /// Find and add one shape (plus `repeat` extra ones). Returns the number
+    /// of candidates scored.
+    pub fn step(&mut self, shape_type: i32, alpha: i32, repeat: usize) -> usize {
+        self.counter = 0;
+        self.rules = self.cons.resolve(self.w, self.h, self.shapes.len());
+        self.gpu_draw_now = self.cfg.gpu_draw && Shape::gpu_supported(shape_type);
+        // Curves (mode 6) cost much more CPU time per candidate than the
+        // other kinds, so they keep the older scheme: every batch is prepared
+        // on all threads while the GPU scores the batch before it.
+        self.joined = self.gpu_draw_now && shape_type != 6;
+        let use_gpu = self.cfg.gpu_search
+            && self.gpu_draw_now
+            && !self.cfg.check
+            && Shape::gpu_search_supported(shape_type);
+        let best = if use_gpu {
+            let (best, expected) = self.search_gpu(shape_type, alpha);
+            let before = self.total as i64;
+            self.add(best);
+            let exact = self.total as i64 - before;
+            let d = (exact - expected).abs();
+            let sc = &mut self.search_check;
+            if matches!(best.shape, Shape::Quadratic { .. } | Shape::RotatedEllipse { .. } | Shape::Polygon { .. }) {
+                sc.near_shapes += 1;
+                sc.near_max_rel = sc.near_max_rel.max(d as f64 / exact.unsigned_abs().max(1) as f64);
+            } else {
+                sc.shapes += 1;
+                sc.differ += (d != 0) as usize;
+                sc.max_abs_diff = sc.max_abs_diff.max(d);
+            }
+            best
+        } else {
+            let best = self.search_cpu(shape_type, alpha);
+            self.add(best);
+            best
+        };
 
         let mut state = best;
         for _ in 0..repeat {
@@ -937,6 +1137,17 @@ impl Model {
             self.add(state);
         }
         self.counter
+    }
+
+    /// End-of-run self-check: the running error (updated shape by shape)
+    /// and the error recomputed from the whole canvas. They must be equal;
+    /// a difference means the running score drifted. Returns None if they
+    /// match, else (running score, recomputed score, running error,
+    /// recomputed error).
+    pub fn self_check(&self) -> Option<(f64, f64, u64, u64)> {
+        let m = self.cfg.metric;
+        let exact = difference_full(m, &self.target, &self.current);
+        (exact != self.total).then(|| (self.score, score_of(m, exact, self.w, self.h), self.total, exact))
     }
 
     /// Commit a shape: exact CPU color and error, then update the GPU copy.

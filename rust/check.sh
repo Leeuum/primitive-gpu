@@ -3,6 +3,9 @@
 # Usage: ./check.sh          compare with the saved numbers
 #        ./check.sh --save   save the numbers of the rows that ran as the new reference; other saved rows stay
 # The run fails when a row has more mismatching candidates or more wrong batch winners than the saved row, or has no saved row.
+# It also runs the GPU search (-search gpu; -check turns it off) for every mode and once with creative rules, and fails if a triangle, rectangle,
+# ellipse, circle or rotated rectangle's expected score differs from the exact one, or a curve, rotated ellipse or
+# polygon's differs by more than NEAR_MAX (relative), or if the end-of-run self-check (running score against a full recompute) fails.
 set -euo pipefail
 cd "$(dirname "$0")"
 BIN=${BIN:-target/release/primitive-gpu}
@@ -48,6 +51,36 @@ bad=$(awk -F'\t' 'NR==FNR { k=$1 FS $2 FS $3; d[k]=$5; w[k]=$7; next }
     if (!(k in d)) { printf "  metric=%s raster=%s mode=%s: no saved row\n", $1, $2, $3; next }
     if ($5=="" || $7=="" || $5+0 > d[k]+0 || $7+0 > w[k]+0)
       printf "  metric=%s raster=%s mode=%s: differ %s (saved %s), wrong winners %s (saved %s)\n", $1, $2, $3, $5, d[k], $7, w[k] }' "$BASE" "$new")
+# The GPU search: for kinds 1 to 5 every shape's expected error change must
+# equal the exact one. Kinds 6 to 8 are drawn only close to exact on the GPU,
+# so for them the largest relative difference must stay under NEAR_MAX.
+SEARCH_MODES=${SEARCH_MODES:-"0 1 2 3 4 5 6 7 8"}
+SEARCH_N=${SEARCH_N:-200}
+NEAR_MAX=${NEAR_MAX:-0.25}
+# Creative rules (search.wgsl random_with / mutate_with): mode 0 with an angle
+# step, a size limit, a ratio limit and a grid.
+SEARCH_RULES=${SEARCH_RULES:-"-angle-step 30 -max-size 25 -max-ratio 3 -grid 40"}
+for e in $METRICS; do
+  for m in $SEARCH_MODES rules; do
+    if [ "$m" = rules ]; then set -- -m 0 $SEARCH_RULES; else set -- -m "$m"; fi
+    out=$("$BIN" -i "../examples/$PIC.png" -o /tmp/check_out.png -n "$SEARCH_N" "$@" -seed 1 -v -search gpu -metric "$e" 2>&1)
+    lines=$(grep "^gpu search: " <<<"$out" || true)
+    echo "search metric=$e mode=$m: ${lines:-no gpu search line}" | paste -sd ' '
+    exact=$(sed -n 's/^gpu search: \([0-9]*\) shapes, \([0-9]*\) differ.*/\1 \2/p' <<<"$lines")
+    near=$(sed -n 's/^gpu search: \([0-9]*\) curve.*exact \([0-9.]*\)$/\1 \2/p' <<<"$lines")
+    total=$(( ${exact%% *}+0 + ${near%% *}+0 ))
+    if [ -z "$lines" ] || [ "$total" -ne "$SEARCH_N" ] \
+      || { [ -n "$exact" ] && [ "${exact##* }" -ne 0 ]; } \
+      || { [ -n "$near" ] && awk -v r="${near##* }" -v m="$NEAR_MAX" 'BEGIN { exit !(r > m) }'; }; then
+      bad="$bad
+  search metric=$e mode=$m: ${lines:-the GPU search did not run}"
+    fi
+    if grep -q "^WARNING: self-check failed" <<<"$out"; then
+      bad="$bad
+  search metric=$e mode=$m: $(grep "^WARNING: self-check failed" <<<"$out")"
+    fi
+  done
+done
 if [ -n "$bad" ]; then
   echo "FAIL: worse than $BASE"
   echo "$bad"

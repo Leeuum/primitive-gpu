@@ -12,6 +12,7 @@ use primitive_gpu::model::{self, Model, SearchConfig};
 use primitive_gpu::shapes::Shape;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -52,9 +53,47 @@ const OFF_AT_ZERO: &[&str] = &["alpha", "c_min_size", "c_max_size", "c_min_ratio
 /// A painted area: width, height, gray values.
 type MaskData = (usize, usize, Vec<u8>);
 
-/// The painted area in the form the search uses, kept until it changes.
+/// Long side of the stored masks of a mask file. They are stretched to the
+/// working size, so a new working size does not read the file again.
+const MASK_SIZE: u32 = 512;
+
+/// A mask video or mask pictures, all read: picture N is the mask of video
+/// frame N. White = the marked area. It replaces the painted area.
+struct MaskFile {
+    name: String,
+    /// The masks, one gray byte per pixel, one after the other.
+    raw: PathBuf,
+    w: usize,
+    h: usize,
+    count: usize,
+}
+
+/// A mask file that is being read.
+struct MaskDecode {
+    job: Decoder,
+    name: String,
+    raw: PathBuf,
+    w: u32,
+    h: u32,
+    expected: f64,
+    /// An uploaded file or folder, deleted after reading. None = the
+    /// user's own files, which are only read.
+    owned: Option<PathBuf>,
+}
+
+/// Where an area comes from.
+#[derive(PartialEq)]
+enum AreaSource {
+    Painted(MaskData),
+    /// This picture of the mask file.
+    File { index: usize, invert: bool },
+}
+
+/// The area in the form the search uses, kept until it changes.
 struct BuiltArea {
-    source: MaskData,
+    source: AreaSource,
+    /// Mask file: nothing is allowed, so the frame gets no new shapes.
+    empty: bool,
     size: (i32, i32),
     detail: bool,
     mask: Option<Arc<Mask>>,
@@ -152,9 +191,25 @@ pub struct Settings {
     pub seed: String,
     /// Video: each frame starts from the previous frame's picture.
     pub build_on: bool,
+    /// Video "reuse" mode: each frame starts with the previous frame's
+    /// shapes, each with a new color, and keeps the ones that still help.
+    /// Off when `build_on` is on.
+    pub reuse: bool,
+    /// "Reuse" mode: how new shapes are added after the reused ones.
+    /// "topup": until the frame has the full shape count again. "fixed":
+    /// `reuse_new` new shapes per frame.
+    pub reuse_add: String,
+    /// "Reuse" mode with "fixed": new shapes per frame.
+    pub reuse_new: usize,
+    /// "Reuse" mode: each reused shape first tries small moves, so it
+    /// follows the motion.
+    pub reuse_nudge: bool,
     /// "Build on" mode: each frame is built for exactly its own length of
     /// time (1 / frame rate), so the build runs at playback speed.
     pub realtime: bool,
+    /// "Build on" and "reuse" modes: a second thread saves the picture of
+    /// each finished frame (see `FrameSaver`), so building does not wait.
+    pub bg_save: bool,
     /// "Build on" mode: the first frame is drawn on top of the last
     /// frame's picture, so the video joins up when it plays in a loop.
     pub loop_video: bool,
@@ -210,7 +265,12 @@ impl Default for Settings {
             k: 64,
             seed: String::new(),
             build_on: false,
+            reuse: false,
+            reuse_add: "topup".into(),
+            reuse_new: 25,
+            reuse_nudge: true,
             realtime: false,
+            bg_save: false,
             loop_video: false,
             metric: "squared".into(),
             c_angle: "free".into(),
@@ -267,7 +327,14 @@ impl Settings {
         self.frame_digits = self.frame_digits.min(10);
         self.frame_start = self.frame_start.min(1_000_000_000);
         self.seq_fps = if self.seq_fps.is_finite() { self.seq_fps.clamp(1.0, 240.0) } else { 24.0 };
-        self.repeat = self.repeat.min(100);
+        // "Extra shapes per step" is hidden on the page for now, so old
+        // recipes and save files cannot switch it on unseen.
+        self.repeat = 0;
+        self.reuse &= !self.build_on;
+        if self.reuse_add != "fixed" {
+            self.reuse_add = "topup".into();
+        }
+        self.reuse_new = self.reuse_new.clamp(1, 100_000);
         self.chains = self.chains.clamp(1, 1024);
         self.random = self.random.clamp(1, 100_000);
         self.age = self.age.clamp(1, 100_000);
@@ -319,6 +386,18 @@ impl Settings {
         }
     }
 
+    /// Video frames are built in order, each from the one before it
+    /// ("build on" or "reuse" mode).
+    fn chained(&self) -> bool {
+        self.build_on || self.reuse
+    }
+
+    /// "Reuse" mode with "fixed": new shapes per frame, at most the shape
+    /// count (then no shapes are reused).
+    fn reuse_new(&self) -> usize {
+        self.reuse_new.min(self.count)
+    }
+
     fn metric_kind(&self) -> Metric {
         Metric::parse(&self.metric).unwrap_or_default()
     }
@@ -330,6 +409,7 @@ impl Settings {
             age: self.age,
             k: self.k,
             gpu_draw: true,
+            gpu_search: true,
             check: false,
             metric: self.metric_kind(),
         }
@@ -362,11 +442,20 @@ pub enum Cmd {
     KeySmooth { field: String, on: bool },
     /// Move every key at shape `from` to shape `to`.
     KeyMove { from: usize, to: usize },
+    /// Use a mask video, or mask pictures in order, in place of the painted
+    /// area. `owned` is deleted after reading (an upload).
+    LoadMask { files: Vec<PathBuf>, name: String, owned: Option<PathBuf> },
+    /// Swap white and black of the mask file.
+    MaskFileInvert(bool),
+    /// Go back to the painted area.
+    RemoveMaskFile,
     GetMask(oneshot::Sender<Option<MaskData>>),
     /// The recipe (settings, keyframes, painted areas), see `recipe.rs`.
     GetRecipe(oneshot::Sender<serde_json::Value>),
-    /// Use a recipe, or the settings of an older settings file.
-    Recipe(serde_json::Value),
+    /// Use a recipe, or the settings of an older settings file. On a still
+    /// picture, a number builds that many shapes and then pauses (a
+    /// snapshot's "Apply settings to workspace").
+    Recipe(serde_json::Value, Option<usize>),
     /// Render the video. The folder was picked by the user and checked by
     /// `main.rs` (inside the home folder); None uses the default folder.
     Render(Option<PathBuf>),
@@ -382,6 +471,12 @@ pub enum Cmd {
     LoadSave { path: PathBuf, name: String, origin: Option<PathBuf>, recipe: serde_json::Value, shapes: Option<SavedShapes> },
     /// A folder of uploaded pictures, named so that they sort in order.
     LoadSequence { dir: PathBuf, name: String },
+    /// One camera frame (a JPEG from the page). The first one starts a
+    /// camera build; the next ones swap the target picture and keep
+    /// painting on the same canvas. A frame without `start` is dropped
+    /// when no camera picture is running, so that a late frame cannot
+    /// replace a file loaded after the camera.
+    CamFrame { bytes: Vec<u8>, start: bool },
     Export(oneshot::Sender<Result<ExportData, String>>),
     Quit,
 }
@@ -475,6 +570,89 @@ pub fn encoder(slot: Arc<PicSlot>, out: watch::Sender<Arc<Vec<u8>>>) {
             Pic::Jpeg(b) => b,
         };
         out.send_replace(Arc::new(bytes));
+    }
+}
+
+/// Most finished frames that may wait for `FrameSaver`. When they are
+/// all waiting, building waits too, so memory use stays small.
+const MAX_UNSAVED: usize = 32;
+
+/// Saves the pictures of finished video frames on its own thread. A frame
+/// stays in `waiting` until its file is in place, so it can be shown at
+/// any moment.
+struct FrameSaver {
+    shared: Arc<(Mutex<Unsaved>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Unsaved {
+    /// Goes up when the frames are thrown away, so that a picture that is
+    /// being saved at that moment is not kept.
+    build: u64,
+    waiting: BTreeMap<usize, Arc<Pixmap>>,
+    error: Option<String>,
+}
+
+impl FrameSaver {
+    fn new(dir: PathBuf) -> FrameSaver {
+        let shared = Arc::new((Mutex::new(Unsaved::default()), Condvar::new()));
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            let (lock, changed) = &*theirs;
+            let part = dir.join("saving.part");
+            loop {
+                let (build, i, pic) = {
+                    let mut g = lock.lock().unwrap();
+                    loop {
+                        if let Some((i, p)) = g.waiting.first_key_value() {
+                            break (g.build, *i, p.clone());
+                        }
+                        g = changed.wait(g).unwrap();
+                    }
+                };
+                let bytes = jpeg(&load::pixmap_to_rgba(&pic), 85);
+                let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&part, bytes));
+                let mut g = lock.lock().unwrap();
+                if g.build != build {
+                    let _ = std::fs::remove_file(&part);
+                    continue;
+                }
+                if let Err(e) = written.and_then(|_| std::fs::rename(&part, dir.join(format!("{i}.jpg")))) {
+                    g.error = Some(format!("writing the frame cache: {e}"));
+                }
+                g.waiting.remove(&i);
+                changed.notify_all();
+            }
+        });
+        FrameSaver { shared }
+    }
+
+    fn put(&self, i: usize, pic: Pixmap) {
+        let (lock, changed) = &*self.shared;
+        let mut g = lock.lock().unwrap();
+        while g.waiting.len() >= MAX_UNSAVED {
+            g = changed.wait(g).unwrap();
+        }
+        g.waiting.insert(i, Arc::new(pic));
+        changed.notify_all();
+    }
+
+    /// The picture of frame `i` when it is not in its file yet.
+    fn get(&self, i: usize) -> Option<Arc<Pixmap>> {
+        self.shared.0.lock().unwrap().waiting.get(&i).cloned()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.shared.0.lock().unwrap().error.take()
+    }
+
+    /// Forgets every frame that is not saved yet. Call it before the folder
+    /// of saved frames is removed.
+    fn clear(&self) {
+        let mut g = self.shared.0.lock().unwrap();
+        g.build += 1;
+        g.waiting.clear();
+        g.error = None;
     }
 }
 
@@ -657,6 +835,13 @@ pub struct Worker {
     applied: (u32, String, String, String),
     /// The painted area where shapes may be: width, height, gray values.
     mask: Option<(usize, usize, Vec<u8>)>,
+    mask_file: Option<MaskFile>,
+    mask_decode: Option<MaskDecode>,
+    mask_file_invert: bool,
+    /// The mask file changed after shapes were made: Restart uses it on all.
+    mask_stale: bool,
+    /// The mask of the frame in the model is all black: no new shapes.
+    area_empty: bool,
     /// The seed the current search was started with (shown on the page).
     used_seed: u64,
     source: Source,
@@ -688,8 +873,12 @@ pub struct Worker {
     build_time: Duration,
     dirty_pic: bool,
     dirty_status: bool,
+    /// "Reuse" mode: how many reused shapes the frame being built started
+    /// with. None = the first frame, which is built in full.
+    reuse_base: Option<usize>,
     /// Last shown "build on" frame from the cache, so it is not sent twice.
     shown_cached: Option<usize>,
+    saver: FrameSaver,
     loop_pass: LoopState,
     /// Restart with a new working size: the frame the playhead was on, to
     /// go back to when the video is decoded again.
@@ -710,6 +899,10 @@ pub struct Worker {
     key_sig: Option<serde_json::Value>,
     /// Goes up when a keyframe changes the painted area.
     mask_rev: u64,
+    /// The still picture is a live camera feed (see `Cmd::CamFrame`).
+    camera: bool,
+    /// Still picture: pause the build at this many shapes (see `Cmd::Recipe`).
+    stop_at: Option<usize>,
 }
 
 fn bg_from(background: &str, target: &[u8]) -> [u8; 4] {
@@ -723,25 +916,54 @@ fn bg_from(background: &str, target: &[u8]) -> [u8; 4] {
 /// Starts a thread that reads the pictures of an image sequence in order,
 /// scales each to `w` x `h` and appends it to `raw` as straight RGBA, the
 /// same layout ffmpeg writes for a video.
-fn read_pictures(files: Vec<PathBuf>, w: u32, h: u32, raw: PathBuf) -> Decoder {
+/// `gray`: write one byte per pixel, brightness times opacity (a mask).
+fn read_pictures(files: Vec<PathBuf>, w: u32, h: u32, gray: bool, raw: PathBuf) -> Decoder {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = std::thread::spawn(move || -> Result<(), String> {
         let mut out = std::io::BufWriter::new(File::create(&raw).map_err(|e| e.to_string())?);
-        for (i, f) in files.iter().enumerate() {
-            if flag.load(Ordering::Relaxed) {
-                return Err("stopped".into());
-            }
+        let read = |i: usize, f: &Path| -> Result<Vec<u8>, String> {
             let img = load::open_image(&f.to_string_lossy()).map_err(|_| format!("picture {} of {} is not a picture this program can read", i + 1, files.len()))?;
             let mut rgba = img.to_rgba8();
             if rgba.dimensions() != (w, h) {
                 rgba = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
             }
-            out.write_all(rgba.as_raw()).map_err(|e| e.to_string())?;
+            if !gray {
+                return Ok(rgba.into_raw());
+            }
+            Ok(rgba
+                .pixels()
+                .map(|p| {
+                    let [r, g, b, a] = p.0.map(|v| v as u32);
+                    ((r * 299 + g * 587 + b * 114) / 1000 * a / 255) as u8
+                })
+                .collect())
+        };
+        // Several pictures at a time, written in order.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        for (k, group) in files.chunks(threads).enumerate() {
+            if flag.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let done: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+                let read = &read;
+                let jobs: Vec<_> = group.iter().enumerate().map(|(j, f)| s.spawn(move || read(k * threads + j, f))).collect();
+                jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("the picture reader crashed".into()))).collect()
+            });
+            for px in done {
+                out.write_all(&px?).map_err(|e| e.to_string())?;
+            }
         }
         out.flush().map_err(|e| e.to_string())
     });
     Decoder::Images { handle: Some(handle), stop }
+}
+
+/// Sets the frame that is loaded in the model.
+fn v_cur(source: &mut Source, i: usize) {
+    if let Source::Video(v) = source {
+        v.cur = i;
+    }
 }
 
 /// Removes a file, or a whole folder (an uploaded image sequence).
@@ -772,6 +994,7 @@ impl Worker {
         busy: Arc<AtomicBool>,
     ) -> Worker {
         let settings = Settings::default();
+        let saver = FrameSaver::new(tmp.join("built"));
         Worker {
             rx,
             tmp,
@@ -779,6 +1002,11 @@ impl Worker {
             render_dir,
             applied: settings.restart_key(),
             mask: None,
+            mask_file: None,
+            mask_decode: None,
+            mask_file_invert: false,
+            mask_stale: false,
+            area_empty: false,
             used_seed: 0,
             settings,
             source: Source::None,
@@ -802,6 +1030,8 @@ impl Worker {
             dirty_pic: false,
             dirty_status: true,
             shown_cached: None,
+            saver,
+            reuse_base: None,
             loop_pass: LoopState::Idle,
             restart_view: None,
             built_area: None,
@@ -812,6 +1042,8 @@ impl Worker {
             origin: None,
             key_sig: None,
             mask_rev: 0,
+            camera: false,
+            stop_at: None,
         }
     }
 
@@ -829,6 +1061,8 @@ impl Worker {
             // for the idle time as well.
             let due = PUBLISH_EVERY.saturating_sub(self.last_publish.elapsed());
             let wait = self.idle_wait().map(|d| if self.dirty_pic || self.dirty_status { d.min(due) } else { d });
+            // Look often whether the masks are read.
+            let wait = if self.mask_decode.is_some() { wait.map(|d| d.min(Duration::from_millis(100))) } else { wait };
             let first = match wait {
                 None => self.rx.try_recv().ok(),
                 Some(d) => match self.rx.recv_timeout(d) {
@@ -848,6 +1082,10 @@ impl Worker {
                 if matches!(c, Cmd::ShapeView(_)) && matches!(cmds.peek(), Some(Cmd::ShapeView(_))) {
                     continue;
                 }
+                // Camera: only the newest frame matters.
+                if matches!(c, Cmd::CamFrame { .. }) && matches!(cmds.peek(), Some(Cmd::CamFrame { .. })) {
+                    continue;
+                }
                 self.command(c);
             }
             self.tick();
@@ -860,13 +1098,15 @@ impl Worker {
     /// server does not stop by itself while this is true. Playing a video
     /// does not count.
     fn is_busy(&self) -> bool {
-        self.decode.is_some() || self.render.is_some() || self.idle_wait().is_none() || self.rt_wait().is_some()
+        self.decode.is_some() || self.mask_decode.is_some() || self.render.is_some() || self.idle_wait().is_none() || self.rt_wait().is_some()
     }
 
     fn shutdown(&mut self) {
         if let Some(mut d) = self.decode.take() {
             d.job.kill();
         }
+        self.remove_mask_file();
+        self.saver.clear();
         self.cancel_render();
     }
 
@@ -885,7 +1125,7 @@ impl Worker {
 
     /// True when frame building is paused. Only "build on" mode can pause.
     fn building_paused(&self) -> bool {
-        self.build_paused.is_some() && self.settings.build_on && self.video().is_some()
+        self.build_paused.is_some() && self.settings.chained() && self.video().is_some()
     }
 
     /// "Real time" building is on for this source.
@@ -1013,8 +1253,20 @@ impl Worker {
     }
 
     /// `Settings::done` for the picture that is being worked on now.
+    /// In "reuse" mode with a fixed number, the first frame is full at the
+    /// shape count and a later frame when it has that many new shapes.
     fn full(&self) -> bool {
-        self.model.as_ref().is_some_and(|m| self.settings.done(m.shapes.len(), Some(m.score), m.contrast))
+        let Some(m) = &self.model else { return false };
+        if self.area_empty {
+            return true;
+        }
+        let s = &self.settings;
+        // "Stop at match" is not used here: the first frame gets the full
+        // shape count, the later ones their number of new shapes.
+        if s.reuse && s.reuse_add == "fixed" && self.video().is_some() {
+            return m.shapes.len() >= self.reuse_base.map_or(s.count, |base| base + s.reuse_new());
+        }
+        s.done(m.shapes.len(), Some(m.score), m.contrast)
     }
 
     /// True when there is search work that "Restart" or a mode flip would
@@ -1053,10 +1305,10 @@ impl Worker {
                 } else if self.loop_pending() {
                     return None;
                 }
-                if self.settings.build_on && v.frontier < v.frames.len() && !self.building_paused() {
+                if self.settings.chained() && v.frontier < v.frames.len() && !self.building_paused() {
                     return self.rt_wait();
                 }
-                if !full && !self.settings.build_on {
+                if !full && !self.settings.chained() {
                     return None;
                 }
                 if self.playing {
@@ -1085,6 +1337,7 @@ impl Worker {
                 self.apply_settings(s.clamped());
             }
             Cmd::Play => {
+                self.stop_at = None;
                 if self.render.is_some() {
                     return;
                 }
@@ -1104,6 +1357,7 @@ impl Worker {
                 }
             }
             Cmd::Pause => {
+                self.stop_at = None;
                 self.playing = false;
                 if let Source::Video(v) = &mut self.source {
                     v.clock = None;
@@ -1124,6 +1378,7 @@ impl Worker {
                 }
             }
             Cmd::Restart => {
+                self.stop_at = None;
                 if self.render.is_none() {
                     self.restart();
                 }
@@ -1152,6 +1407,7 @@ impl Worker {
                 self.load(path, name);
                 self.origin = origin;
             }
+            Cmd::CamFrame { bytes, start } => self.camera_frame(bytes, start),
             Cmd::GetSave(reply) => {
                 let _ = reply.send(self.save_data());
             }
@@ -1199,18 +1455,44 @@ impl Worker {
                     self.key_move(from, to);
                 }
             }
+            Cmd::LoadMask { files, name, owned } => {
+                if self.render.is_some() {
+                    if let Some(p) = owned {
+                        remove_path(&p);
+                    }
+                    return self.fail("A render is running. Load the mask when it is done.");
+                }
+                self.load_mask(files, name, owned);
+            }
+            Cmd::MaskFileInvert(on) => {
+                if self.render.is_none() && self.mask_file_invert != on {
+                    self.mask_file_invert = on;
+                    self.mask_file_changed();
+                }
+            }
+            Cmd::RemoveMaskFile => {
+                if self.render.is_none() {
+                    self.remove_mask_file();
+                    self.mask_file_changed();
+                }
+            }
             Cmd::GetMask(reply) => {
                 let _ = reply.send(self.mask.clone());
             }
             Cmd::GetRecipe(reply) => {
                 let _ = reply.send(self.recipe());
             }
-            Cmd::Recipe(r) => {
+            Cmd::Recipe(r, play_to) => {
                 if self.render.is_some() {
                     self.fail("A render is running. Cancel it before loading a recipe.");
                     return;
                 }
                 self.apply_recipe(r);
+                if let (Some(n), Source::Image(_), true) = (play_to, &self.source, self.model.is_some()) {
+                    self.stop_at = Some(n.min(self.settings.count));
+                    self.playing = !self.full() && n > 0;
+                    self.dirty_status = true;
+                }
             }
             Cmd::Quit => {}
         }
@@ -1272,6 +1554,7 @@ impl Worker {
         }
         let n = n.min(self.settings.count);
         self.playing = false;
+        self.stop_at = None;
         self.shape_view = Some(n);
         self.set_values(self.keyed_values(n));
         self.key_sig = None;
@@ -1514,8 +1797,9 @@ impl Worker {
             self.shown_cached = None;
             self.dirty_pic = true;
         }
-        // A flip of "fresh / build on" clears every frame.
-        if old.build_on != new.build_on && self.video().is_some() {
+        // A change of video mode ("fresh", "build on" or "reuse") clears
+        // every frame.
+        if (old.build_on, old.reuse) != (new.build_on, new.reuse) && self.video().is_some() {
             self.reset_video_frames();
         }
         // A higher shape count or another stop setting lets a finished
@@ -1528,7 +1812,7 @@ impl Worker {
             }
         }
         // A lower shape count cuts the current picture.
-        if new.count < old.count && !(self.settings.build_on && self.video().is_some()) {
+        if new.count < old.count && !(self.settings.chained() && self.video().is_some()) {
             let n = self.settings.count;
             if let Some(m) = &mut self.model {
                 if m.shapes.len() > n {
@@ -1601,7 +1885,7 @@ impl Worker {
     }
 
     fn seek(&mut self, f: usize) {
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
         let Source::Video(v) = &mut self.source else { return };
         let n = v.frames.len();
         let mut f = f.min(n.saturating_sub(1));
@@ -1626,6 +1910,7 @@ impl Worker {
             let _ = std::fs::remove_file(&d.raw);
             remove_path(&d.path);
         }
+        self.remove_mask_file();
         match std::mem::replace(&mut self.source, Source::None) {
             Source::Image(i) => {
                 let _ = std::fs::remove_file(&i.path);
@@ -1636,6 +1921,7 @@ impl Worker {
             }
             Source::None => {}
         }
+        self.saver.clear();
         let _ = std::fs::remove_dir_all(self.tmp.join("built"));
         self.model = None;
         self.playing = false;
@@ -1648,6 +1934,46 @@ impl Worker {
         self.shape_view = None;
         self.key_sig = None;
         self.origin = None;
+        self.camera = false;
+    }
+
+    /// A camera frame. The first frame (or one of another size) starts a
+    /// still-picture build from it. After that each frame becomes the new
+    /// target and the shapes go on top of the canvas so far, like "build
+    /// on" video mode. The shape list starts empty for each frame.
+    fn camera_frame(&mut self, bytes: Vec<u8>, start: bool) {
+        if self.render.is_some() || (!self.camera && !start) {
+            return;
+        }
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i,
+            Err(_) => return,
+        };
+        if self.camera && self.model.is_some() {
+            let small = load::shrink(img, self.settings.work_size);
+            let (target, w, h) = load::premultiplied(&small);
+            let m = self.model.as_mut().unwrap();
+            if (w, h) == (m.w, m.h) {
+                let start = (m.current().to_vec(), m.canvas.clone());
+                let bg = m.bg;
+                m.set_target(target, bg, Some(start));
+                self.shape_view = None;
+                self.dirty_pic = true;
+                self.publish_original();
+                return;
+            }
+        }
+        // Removes the old source (and an old camera frame) first.
+        self.clear_source();
+        let path = self.tmp.join("camera.jpg");
+        if let Err(e) = std::fs::write(&path, &bytes) {
+            return self.fail(format!("saving the camera frame: {e}"));
+        }
+        self.error = None;
+        self.render_file = None;
+        self.source = Source::Image(ImageSrc { path, name: "camera".into() });
+        self.start_image(true);
+        self.camera = true;
     }
 
     // ----------------------------------------------------------- save files
@@ -1660,6 +1986,10 @@ impl Worker {
             (Source::None, None) => ("none", String::new(), None),
         };
         let shapes = match (&self.source, &self.model) {
+            // Camera: the shapes are only those of the last frame, painted
+            // over the older frames, so they would not give the picture
+            // back. The save keeps the recipe and the first frame.
+            (Source::Image(_), Some(_)) if self.camera => None,
             (Source::Image(_), Some(m)) => Some(SavedShapes {
                 w: m.w,
                 h: m.h,
@@ -1777,7 +2107,7 @@ impl Worker {
     fn needs_restart(&self) -> bool {
         let (k, a) = (self.settings.restart_key(), &self.applied);
         let seed_ok = k.2.is_empty() || k.2 == self.used_seed.to_string();
-        k.0 != a.0 || k.1 != a.1 || k.3 != a.3 || !seed_ok
+        self.mask_stale || k.0 != a.0 || k.1 != a.1 || k.3 != a.3 || !seed_ok
     }
 
     fn seed(&self) -> u64 {
@@ -1790,45 +2120,180 @@ impl Worker {
         bg_from(&self.settings.background, target)
     }
 
-    /// Give the model the shape rules from the settings and the painted
-    /// area (stretched to the working size).
+    /// Give the model the shape rules from the settings and the area: the
+    /// mask of the frame in the model, or the painted area (stretched to
+    /// the working size).
     fn push_constraints(&mut self) {
-        let Some(m) = &mut self.model else {
+        self.area_empty = false;
+        let Some((mw, mh)) = self.model.as_ref().map(|m| (m.w, m.h)) else {
             return;
         };
         let mut c = self.settings.constraints();
-        if let Some(mask) = &self.mask {
+        let frame = self.video().map_or(0, |v| v.cur);
+        let source = match (&self.mask_file, &self.mask) {
+            // After the last mask there is no limit.
+            (Some(f), _) => (frame < f.count).then_some(AreaSource::File { index: frame, invert: self.mask_file_invert }),
+            (None, Some(m)) => Some(AreaSource::Painted(m.clone())),
+            (None, None) => None,
+        };
+        if let Some(source) = source {
             // Smooth keyframes come here for every shape. Making the area
             // again each time would slow the build down.
             let detail = self.settings.c_area == "detail";
-            let size = (m.w, m.h);
-            if !self.built_area.as_ref().is_some_and(|b| b.source == *mask && b.size == size && b.detail == detail) {
-                let (sw, sh, src) = mask;
-                let (w, h) = (m.w as usize, m.h as usize);
-                let gray: Vec<u8> = (0..w * h).map(|i| src[(i / w * sh / h) * sw + (i % w) * sw / w]).collect();
-                let (made_mask, made_detail) = if detail {
-                    (None, Detail::new(m.w, m.h, &gray).map(std::sync::Arc::new))
-                } else {
-                    (Mask::new(m.w, m.h, &gray).map(std::sync::Arc::new), None)
+            let size = (mw, mh);
+            if !self.built_area.as_ref().is_some_and(|b| b.source == source && b.size == size && b.detail == detail) {
+                let from_file = matches!(source, AreaSource::File { .. });
+                let read;
+                let (sw, sh, src) = match &source {
+                    AreaSource::Painted(m) => (m.0, m.1, &m.2),
+                    AreaSource::File { index, invert } => match self.read_mask(*index, *invert) {
+                        Ok(m) => {
+                            read = m;
+                            (read.0, read.1, &read.2)
+                        }
+                        Err(e) => return self.fail(e),
+                    },
                 };
-                self.built_area = Some(BuiltArea { source: mask.clone(), size, detail, mask: made_mask, detail_map: made_detail });
+                let (w, h) = (mw as usize, mh as usize);
+                let gray: Vec<u8> = (0..w * h).map(|i| src[(i / w * sh / h) * sw + (i % w) * sw / w]).collect();
+                let (made_mask, made_detail) = if !detail {
+                    (Mask::new(mw, mh, &gray).map(std::sync::Arc::new), None)
+                } else if from_file {
+                    (None, Some(std::sync::Arc::new(Detail::from_gray(mw, mh, &gray))))
+                } else {
+                    (None, Detail::new(mw, mh, &gray).map(std::sync::Arc::new))
+                };
+                let empty = from_file && !detail && gray.iter().all(|&g| g < 128);
+                self.built_area = Some(BuiltArea { source, empty, size, detail, mask: made_mask, detail_map: made_detail });
             }
             if let Some(b) = &self.built_area {
                 c.mask = b.mask.clone();
                 c.detail = b.detail_map.clone();
+                self.area_empty = b.empty;
             }
         }
-        m.set_constraints(c);
+        if let Some(m) = &mut self.model {
+            m.set_constraints(c);
+        }
+    }
+
+    // --------------------------------------------------------- mask file
+
+    /// Starts reading a mask video, or mask pictures in order.
+    fn load_mask(&mut self, files: Vec<PathBuf>, name: String, owned: Option<PathBuf>) {
+        self.remove_mask_file();
+        self.mask_file_invert = false;
+        self.mask_file_changed();
+        self.error = None;
+        match self.start_mask(&files, &name) {
+            Ok((job, raw, w, h, expected)) => self.mask_decode = Some(MaskDecode { job, name, raw, w, h, expected, owned }),
+            Err(e) => {
+                if let Some(p) = owned {
+                    remove_path(&p);
+                }
+                self.fail(e);
+            }
+        }
+    }
+
+    fn start_mask(&self, files: &[PathBuf], name: &str) -> Result<(Decoder, PathBuf, u32, u32, f64), String> {
+        if matches!(self.source, Source::None) && self.decode.is_none() || self.camera {
+            return Err("Load a picture or a video first, then its mask.".into());
+        }
+        let first = files.first().ok_or("There are no mask pictures.")?;
+        let ext = first.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let info = if files.len() > 1 || STILL_EXT.contains(&ext.as_str()) { None } else { video::probe(first)? };
+        let (sw, sh, expected) = match &info {
+            Some(i) => (i.width, i.height, (i.duration * i.fps).max(1.0)),
+            None => {
+                let img = load::open_image(&first.to_string_lossy()).map_err(|_| format!("Could not read the mask {name}."))?;
+                (img.width(), img.height(), files.len() as f64)
+            }
+        };
+        let (w, h) = video::fit(sw, sh, MASK_SIZE);
+        if expected * (w * h) as f64 > MAX_DECODE_BYTES {
+            return Err(format!("The mask {name} is too long."));
+        }
+        let raw = self.tmp.join("mask.gray");
+        let job = match &info {
+            Some(i) => Decoder::Ffmpeg(video::start_decode(first, i, w, h, "gray", &raw)?),
+            None => read_pictures(files.to_vec(), w, h, true, raw.clone()),
+        };
+        Ok((job, raw, w, h, expected))
+    }
+
+    /// Takes over the masks when they are all read.
+    fn poll_mask(&mut self) {
+        let Some(d) = &mut self.mask_decode else { return };
+        self.dirty_status = true;
+        let Some(res) = d.job.poll() else { return };
+        let d = self.mask_decode.take().unwrap();
+        if let Some(p) = &d.owned {
+            remove_path(p);
+        }
+        let count = std::fs::metadata(&d.raw).map(|m| m.len()).unwrap_or(0) as usize / (d.w * d.h) as usize;
+        if res.is_err() || count == 0 {
+            let _ = std::fs::remove_file(&d.raw);
+            return self.fail(format!("Could not read the mask {}: {}", d.name, res.err().unwrap_or_default()));
+        }
+        self.mask_file = Some(MaskFile { name: d.name, raw: d.raw, w: d.w as usize, h: d.h as usize, count });
+        self.mask_file_changed();
+    }
+
+    /// Forgets the mask file, or stops reading it.
+    fn remove_mask_file(&mut self) {
+        if let Some(mut d) = self.mask_decode.take() {
+            d.job.kill();
+            let _ = std::fs::remove_file(&d.raw);
+            if let Some(p) = &d.owned {
+                remove_path(p);
+            }
+        }
+        if let Some(f) = self.mask_file.take() {
+            let _ = std::fs::remove_file(&f.raw);
+            self.mask_stale = self.has_work();
+        }
+        self.built_area = None;
+        self.dirty_status = true;
+    }
+
+    /// Uses the changed mask file for the shapes from now on.
+    fn mask_file_changed(&mut self) {
+        if self.mask_file.is_some() {
+            self.mask_stale = self.has_work();
+        }
+        self.built_area = None;
+        self.push_constraints();
+        self.dirty_status = true;
+    }
+
+    /// Mask `i` of the mask file.
+    fn read_mask(&self, i: usize, invert: bool) -> Result<MaskData, String> {
+        let f = self.mask_file.as_ref().ok_or("no mask file")?;
+        let mut buf = vec![0u8; f.w * f.h];
+        let mut file = File::open(&f.raw).map_err(|e| format!("reading masks: {e}"))?;
+        file.seek(SeekFrom::Start((i * buf.len()) as u64)).map_err(|e| format!("reading masks: {e}"))?;
+        file.read_exact(&mut buf).map_err(|e| format!("reading mask {}: {e}", i + 1))?;
+        if invert {
+            buf.iter_mut().for_each(|g| *g = 255 - *g);
+        }
+        Ok((f.w, f.h, buf))
     }
 
     fn new_model(&mut self, target: Vec<u8>, w: i32, h: i32) -> bool {
         let bg = self.bg_for(&target);
         let seed = self.seed();
+        // Free the old model's GPU setup first, so two large ones are never
+        // held at once.
+        self.model = None;
         match Model::new(target, w, h, bg, PREVIEW, self.settings.search(), seed) {
             Ok(m) => {
                 self.used_seed = seed;
                 self.model = Some(m);
                 self.build_time = Duration::ZERO;
+                self.mask_stale = false;
+                // A new build starts with a full first frame in "reuse" mode.
+                self.reuse_base = None;
                 self.push_constraints();
                 // A new build starts its own "real time" clock. An old one
                 // would be in the past and leave the first frames empty.
@@ -1860,6 +2325,7 @@ impl Worker {
         m.restart(bg, seed);
         self.used_seed = seed;
         self.build_time = Duration::ZERO;
+        self.mask_stale = false;
         self.push_constraints();
         self.rt_due = None;
         self.applied = key;
@@ -1928,8 +2394,8 @@ impl Worker {
         }
         let raw = self.tmp.join("frames.rgba");
         let job = match &files {
-            Some(list) => Ok(read_pictures(list.clone(), w, h, raw.clone())),
-            None => video::start_decode(&path, &info, w, h, &raw).map(Decoder::Ffmpeg),
+            Some(list) => Ok(read_pictures(list.clone(), w, h, false, raw.clone())),
+            None => video::start_decode(&path, &info, w, h, "rgba", &raw).map(Decoder::Ffmpeg),
         };
         match job {
             Ok(job) => self.decode = Some(Decode { job, files, path, name, info, raw, w, h, expected }),
@@ -1963,7 +2429,7 @@ impl Worker {
                     self.fail(format!("Could not decode {}: {}", d.name, res.err().unwrap_or_default()));
                     return;
                 }
-                let keep = if self.settings.build_on { 0 } else { keep.min(n as usize - 1) };
+                let keep = if self.settings.chained() { 0 } else { keep.min(n as usize - 1) };
                 let v = VideoSrc {
                     path: d.path,
                     files: d.files,
@@ -2033,11 +2499,13 @@ impl Worker {
     /// the frame the playhead is on. "Build on" mode goes back to frame 0,
     /// because every frame there needs the frames before it.
     fn reset_video_frames(&mut self) {
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
+        self.saver.clear();
         let _ = std::fs::remove_dir_all(self.tmp.join("built"));
         self.shown_cached = None;
         self.rt_due = None;
         self.loop_pass = LoopState::Idle;
+        self.reuse_base = None;
         let Source::Video(v) = &mut self.source else { return };
         for f in &mut v.frames {
             *f = FrameData::default();
@@ -2100,6 +2568,10 @@ impl Worker {
             Err(e) => return self.fail(e),
         };
         let bg = bg_from(&self.applied.1, &target);
+        if let Source::Video(v) = &mut self.source {
+            v.cur = i;
+        }
+        self.push_constraints();
         let (Some(m), Source::Video(v)) = (&mut self.model, &mut self.source) else { return };
         let fd = &mut v.frames[i];
         fd.shapes.truncate(count);
@@ -2108,7 +2580,6 @@ impl Worker {
         m.set_target(target, bg, None);
         m.load_shapes(&fd.shapes, &fd.colors, &fd.scores);
         self.build_time = fd.time;
-        v.cur = i;
         self.dirty_pic = true;
         self.publish_original();
     }
@@ -2119,7 +2590,8 @@ impl Worker {
         // Extra shapes stop at the next keyframe.
         let next_key = self.tracks.values().filter_map(|t| t.keys.range(len + 1..).next().map(|(at, _)| *at)).min();
         let s = &self.settings;
-        let (mode, alpha, repeat, count) = (s.mode, s.alpha, s.repeat, s.count);
+        // "Extra shapes per step" is hidden for now; keyframes cannot set it either.
+        let (mode, alpha, repeat, count) = (s.mode, s.alpha, 0usize, s.count);
         if let Some(m) = &mut self.model {
             let t0 = Instant::now();
             // Extra shapes stop at the shape count. Cutting shapes afterwards
@@ -2143,11 +2615,15 @@ impl Worker {
         let i = v.frontier;
         v.frames[i] = FrameData { shapes: m.shapes.clone(), colors: m.colors.clone(), scores: m.scores.clone(), contrast: m.contrast, time: self.build_time };
         self.build_time = Duration::ZERO;
-        let dir = self.tmp.join("built");
-        let _ = std::fs::create_dir_all(&dir);
-        let bytes = jpeg(&load::pixmap_to_rgba(&m.canvas), 85);
-        if let Err(e) = std::fs::write(dir.join(format!("{i}.jpg")), bytes) {
-            return self.fail(format!("writing the frame cache: {e}"));
+        if self.settings.bg_save {
+            self.saver.put(i, m.canvas.clone());
+        } else {
+            let dir = self.tmp.join("built");
+            let _ = std::fs::create_dir_all(&dir);
+            let bytes = jpeg(&load::pixmap_to_rgba(&m.canvas), 85);
+            if let Err(e) = std::fs::write(dir.join(format!("{i}.jpg")), bytes) {
+                return self.fail(format!("writing the frame cache: {e}"));
+            }
         }
         v.frontier += 1;
         // A new frame makes the loop frames out of date.
@@ -2164,10 +2640,27 @@ impl Worker {
                 Ok(t) => t,
                 Err(e) => return self.fail(e),
             };
-            let (Some(m), Source::Video(v)) = (&mut self.model, &mut self.source) else { return };
-            let start = (m.current().to_vec(), m.canvas.clone());
-            m.set_target(target, bg0, Some(start));
-            v.cur = next;
+            v_cur(&mut self.source, next);
+            // The mask of the next frame, before shapes are reused on it.
+            self.push_constraints();
+            let s = &self.settings;
+            let limit = if s.reuse_add == "fixed" { s.count.saturating_sub(s.reuse_new()) } else { s.count };
+            let (reuse, nudge, alpha) = (s.reuse, s.reuse_nudge, s.alpha);
+            let Some(m) = &mut self.model else { return };
+            if reuse {
+                // Start on the plain background with the last frame's shapes.
+                let t0 = Instant::now();
+                let (mut shapes, colors, scores) = (m.shapes.clone(), m.colors.clone(), m.scores.clone());
+                if self.area_empty {
+                    shapes.clear();
+                }
+                m.set_target(target, bg0, None);
+                self.reuse_base = Some(m.reuse_shapes(&shapes, &colors, &scores, limit, nudge, alpha));
+                self.build_time = t0.elapsed();
+            } else {
+                let start = (m.current().to_vec(), m.canvas.clone());
+                m.set_target(target, bg0, Some(start));
+            }
             self.publish_original();
         }
         self.dirty_status = true;
@@ -2181,13 +2674,14 @@ impl Worker {
             Ok(t) => t,
             Err(e) => return self.fail(e),
         };
+        v_cur(&mut self.source, 0);
+        self.push_constraints();
         let (Some(m), Source::Video(v)) = (&mut self.model, &mut self.source) else { return };
         let start = v.end1.clone().unwrap_or_else(|| (m.current().to_vec(), m.canvas.clone()));
         v.pass2 = vec![FrameData::default(); v.frames.len()];
         v.pass2_next = 0;
         m.set_target(target, v.bg0, Some(start));
         self.build_time = Duration::ZERO;
-        v.cur = 0;
         self.publish_original();
         self.dirty_status = true;
     }
@@ -2206,10 +2700,11 @@ impl Worker {
                 Ok(t) => t,
                 Err(e) => return self.fail(e),
             };
+            v_cur(&mut self.source, next);
+            self.push_constraints();
             let (Some(m), Source::Video(v)) = (&mut self.model, &mut self.source) else { return };
             let start = (m.current().to_vec(), m.canvas.clone());
             m.set_target(target, v.bg0, Some(start));
-            v.cur = next;
             self.publish_original();
         }
         self.dirty_status = true;
@@ -2218,7 +2713,7 @@ impl Worker {
     /// Moves the playhead by the playback clock. Loops at the end. In
     /// "build on" mode the playhead waits at the first unfinished frame.
     fn advance_clock(&mut self) {
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
         let Source::Video(v) = &mut self.source else { return };
         let Some((t0, f0)) = v.clock else { return };
         let n = v.frames.len();
@@ -2243,6 +2738,10 @@ impl Worker {
     // ----------------------------------------------------------- the tick
 
     fn tick(&mut self) {
+        self.poll_mask();
+        if let Some(e) = self.saver.take_error() {
+            self.fail(e);
+        }
         if self.decode.is_some() {
             return self.poll_decode();
         }
@@ -2261,13 +2760,20 @@ impl Worker {
                     if !self.full() {
                         self.step();
                     }
-                    if self.full() {
+                    if self.stop_at.is_some_and(|n| self.shape_count() >= n) {
+                        self.stop_at = None;
+                        self.playing = false;
+                        self.dirty_status = true;
+                    }
+                    // Camera: the next frame starts a new shape list, so
+                    // a full one only waits for it.
+                    if self.full() && !self.camera {
                         self.playing = false;
                         self.dirty_status = true;
                     }
                 }
             }
-            Source::Video(_) if self.settings.build_on => {
+            Source::Video(_) if self.settings.chained() => {
                 if self.playing {
                     self.advance_clock();
                 }
@@ -2301,6 +2807,9 @@ impl Worker {
     fn start_render(&mut self, dir: Option<PathBuf>) {
         if self.render.is_some() || self.decode.is_some() {
             return;
+        }
+        if self.mask_decode.is_some() {
+            return self.fail("The masks are still being read. Render when they are loaded.");
         }
         let renders = dir.unwrap_or_else(|| self.renders.clone());
         let Some(v) = self.video() else { return };
@@ -2342,7 +2851,7 @@ impl Worker {
             }
         };
         let svg = matches!(sink, Sink::Files { fmt: "svg", .. });
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
         let out = (build_on && !svg).then(|| model::blank_canvas(ow, oh, bg0));
         let acc = (build_on && svg).then(|| (Vec::new(), Vec::new()));
         self.playing = false;
@@ -2394,7 +2903,8 @@ impl Worker {
     }
 
     fn render_tick(&mut self) {
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
+        let reuse = self.settings.reuse;
         let Source::Video(v) = &self.source else { return self.cancel_render() };
         let n = v.frames.len();
         let i = self.render.as_ref().unwrap().next;
@@ -2432,6 +2942,17 @@ impl Worker {
                 // rest are the second build.
                 let fd = if looping && lap > 0 { v.pass2[i].clone() } else { v.frames[i].clone() };
                 let r = self.render.as_mut().unwrap();
+                let bg0 = v.bg0;
+                // "Reuse" mode: every frame is its own picture.
+                if reuse {
+                    if let Some(out) = &mut r.out {
+                        *out = model::blank_canvas(r.ow, r.oh, bg0);
+                    }
+                    if let Some((shapes, colors)) = &mut r.acc {
+                        shapes.clear();
+                        colors.clear();
+                    }
+                }
                 let frame = if pixels {
                     let out = r.out.as_mut().unwrap();
                     model::draw_shapes(out, &fd.shapes, &fd.colors, r.scale);
@@ -2440,7 +2961,6 @@ impl Worker {
                     let (shapes, colors) = r.acc.as_mut().unwrap();
                     shapes.extend_from_slice(&fd.shapes);
                     colors.extend_from_slice(&fd.colors);
-                    let bg0 = if let Source::Video(v) = &self.source { v.bg0 } else { [0; 4] };
                     (!silent).then(|| Payload::Svg(model::svg_of(r.ow, r.oh, r.scale, bg0, shapes, colors)))
                 };
                 let res = match frame {
@@ -2552,6 +3072,9 @@ impl Worker {
         let Some(m) = &self.model else {
             return Err("Load a picture or a video first.".into());
         };
+        if self.camera {
+            return Err("A camera picture cannot be exported yet: its shapes are only those of the last frame.".into());
+        }
         // A video: the frame on screen.
         let (stem, shapes, colors, bg) = match &self.source {
             Source::None => return Err("Load a picture or a video first.".into()),
@@ -2563,7 +3086,14 @@ impl Worker {
             Source::Video(v) => {
                 let i = v.view.min(v.frames.len().saturating_sub(1));
                 let stem = self.naming().frame(i as u64);
-                if self.settings.build_on {
+                if self.settings.reuse {
+                    // The frame's own shapes, on the background of frame 0.
+                    if i < v.frontier {
+                        (stem, v.frames[i].shapes.clone(), v.frames[i].colors.clone(), v.bg0)
+                    } else {
+                        (stem, m.shapes.clone(), m.colors.clone(), v.bg0)
+                    }
+                } else if self.settings.build_on {
                     // The picture is every shape of every frame up to this one.
                     let done = v.frontier.min(v.frames.len());
                     let mut parts: Vec<&FrameData> = Vec::new();
@@ -2638,7 +3168,7 @@ impl Worker {
     fn shown_stats(&self) -> (usize, Option<f64>, f64, Duration) {
         let live = (self.shape_count(), self.model.as_ref().map(|m| m.score), self.model.as_ref().map_or(0.0, |m| m.contrast), self.build_time);
         let Some(v) = self.video() else { return live };
-        let in_model = if self.settings.build_on { v.view == v.frontier } else { v.view == v.cur };
+        let in_model = if self.settings.chained() { v.view == v.frontier } else { v.view == v.cur };
         match v.frames.get(v.view) {
             Some(f) if !in_model && !f.shapes.is_empty() => (f.shapes.len(), f.scores.last().copied(), f.contrast, f.time),
             Some(_) if !in_model => (0, None, 0.0, Duration::ZERO),
@@ -2648,7 +3178,7 @@ impl Worker {
 
     fn timeline(&self) -> String {
         let Some(v) = self.video() else { return String::new() };
-        let build_on = self.settings.build_on;
+        let build_on = self.settings.chained();
         v.frames
             .iter()
             .enumerate()
@@ -2722,6 +3252,12 @@ impl Worker {
             "seed": m.map(|_| self.used_seed.to_string()),
             "kind": kind,
             "name": name,
+            "camera": self.camera,
+            "mask_file": self.mask_file.as_ref().map(|f| json!({ "name": f.name, "count": f.count, "invert": self.mask_file_invert })),
+            "mask_loading": self.mask_decode.as_ref().map(|d| {
+                let size = std::fs::metadata(&d.raw).map(|m| m.len()).unwrap_or(0) as f64;
+                json!({ "name": d.name, "progress": (size / (d.expected * (d.w * d.h) as f64)).min(1.0) })
+            }),
             // The real place of the file is known (it came from the file browser).
             "origin": self.origin.is_some(),
             "ready": m.is_some(),
@@ -2776,12 +3312,18 @@ impl Worker {
         if self.model.is_none() {
             return;
         }
-        if let (true, Source::Video(v)) = (self.settings.build_on, &self.source) {
+        if let (true, Source::Video(v)) = (self.settings.chained(), &self.source) {
             if v.view < v.frontier {
                 if self.shown_cached == Some(v.view) {
                     return;
                 }
                 let looped = self.settings.loop_video && matches!(self.loop_pass, LoopState::Ready { .. });
+                // Not saved yet ("save pictures in the background").
+                if let Some(p) = (!looped).then(|| self.saver.get(v.view)).flatten() {
+                    self.shown_cached = Some(v.view);
+                    self.pics.put(Pic::Raw((*p).clone()));
+                    return;
+                }
                 let file = if looped { format!("loop-{}.jpg", v.view) } else { format!("{}.jpg", v.view) };
                 let path = self.tmp.join("built").join(file);
                 if let Ok(b) = std::fs::read(path) {

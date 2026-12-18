@@ -114,9 +114,9 @@ function send(obj) {
 
 // -------------------------------------------------------------- settings
 
-const NUM = ["count", "min_count", "mode", "alpha", "work_size", "out_w", "out_h", "repeat", "chains", "random", "age", "k", "frame_digits", "frame_start", "c_grid"];
+const NUM = ["count", "min_count", "mode", "alpha", "work_size", "out_w", "out_h", "repeat", "chains", "random", "age", "k", "frame_digits", "frame_start", "c_grid", "reuse_new"];
 const FLOAT = ["stop_floor", "seq_fps", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_min_ratio", "c_max_ratio"];
-const TEXT = ["background", "metric", "c_angle", "c_area", "out_preset", "export_fmt", "name_pattern"];
+const TEXT = ["background", "metric", "c_angle", "c_area", "out_preset", "export_fmt", "name_pattern", "reuse_add"];
 const ALL = NUM.concat(FLOAT, TEXT);
 
 const FORMATS = {
@@ -151,9 +151,12 @@ function readSettings() {
   for (const k of TEXT) s[k] = $(k).value.trim();
   const sm = parseFloat($("stop_match").value);
   s.stop_match = Number.isFinite(sm) && sm > 0 && sm < 100 ? sm : 0;
-  s.build_on = document.querySelector('input[name=frames][value=build]').checked;
+  s.build_on = $("frames").value === "build";
+  s.reuse = $("frames").value === "reuse";
   s.realtime = $("realtime").checked;
+  s.bg_save = $("bg_save").checked;
   s.loop_video = $("loop_video").checked;
+  s.reuse_nudge = $("reuse_nudge").checked;
   s.c_shrink = $("c_shrink").checked;
   // Unticked "Manual seed" sends an empty seed: a new random one each Restart.
   s.seed = $("seed_lock").checked ? $("seed").value.trim() : "";
@@ -181,9 +184,11 @@ function fillSettings(s) {
   if (!typing) {
     $("alpha-range").value = s.alpha;
     $("work-range").value = s.work_size;
-    document.querySelector(`input[name=frames][value=${s.build_on ? "build" : "fresh"}]`).checked = true;
+    $("frames").value = s.build_on ? "build" : s.reuse ? "reuse" : "fresh";
     $("realtime").checked = !!s.realtime;
+    $("bg_save").checked = !!s.bg_save;
     $("loop_video").checked = !!s.loop_video;
+    $("reuse_nudge").checked = !!s.reuse_nudge;
     $("c_shrink").checked = !!s.c_shrink;
     $("c_angle_deg-range").value = ((s.c_angle_deg % 180) + 180) % 180;
     if (/^#?[0-9a-fA-F]{6}$/.test(s.background)) $("background-pick").value = "#" + s.background.replace("#", "");
@@ -235,6 +240,7 @@ $("settings-save").onclick = async () => {
   } else {
     text = "Save the settings, the keyframes and the painted area. No file is open, so the save holds no picture.";
   }
+  if (st.mask_file) text += " The loaded mask is not kept in the save. Load it again after you open the save.";
   if (!(await popup(text, { ok: "Save", check }))) return;
   const pic = check && $("ask-check").checked ? 1 : 0;
   const dir = await folderFor("save");
@@ -387,7 +393,7 @@ async function loadRecipe(data, name) {
   const image = st && st.kind === "image";
   if (isRecipe && image && st.has_work &&
       !(await ask("recipe-restart", "Loading this recipe starts the picture again and throws away its shapes. Go on?"))) return;
-  if (st && st.kind === "video" && "build_on" in s && s.build_on !== cur.build_on && st.has_work &&
+  if (st && st.kind === "video" && ("build_on" in s || "reuse" in s) && (!!s.build_on !== cur.build_on || !!s.reuse !== cur.reuse) && st.has_work &&
       !(await ask("switch-frames", "These settings switch how video frames are built. That clears the shapes of every frame. Go on?"))) return;
   lastEdit = 0;
   send({ t: "recipe", r: data });
@@ -405,7 +411,7 @@ async function applySettings(loaded) {
   for (const k of known) next[k] = loaded[k];
   // A file type that this kind of source does not offer keeps the current one.
   if (![...$("export_fmt").options].some((o) => o.value === next.export_fmt)) next.export_fmt = cur.export_fmt;
-  if (next.build_on !== cur.build_on && st && st.has_work &&
+  if ((next.build_on !== cur.build_on || next.reuse !== cur.reuse) && st && st.has_work &&
       !(await ask("switch-frames", "These settings switch how video frames are built. That clears the shapes of every frame. Go on?"))) return "cancel";
   lastEdit = 0;
   fillSettings(next);
@@ -416,7 +422,9 @@ $("stop_match").addEventListener("change", sendSettings);
 // An empty title stops the browser's own "select a valid value" popup.
 for (const el of document.querySelectorAll("input")) if (!el.title) el.setAttribute("title", "");
 $("realtime").addEventListener("change", sendSettings);
+$("bg_save").addEventListener("change", sendSettings);
 $("loop_video").addEventListener("change", sendSettings);
+$("reuse_nudge").addEventListener("change", sendSettings);
 $("c_shrink").addEventListener("change", sendSettings);
 $("c_angle").addEventListener("input", showRuleRows);
 $("c_area").addEventListener("input", showRuleRows);
@@ -434,32 +442,31 @@ $("mode").addEventListener("input", sendSettings);
 $("alpha-range").addEventListener("input", () => { $("alpha").value = $("alpha-range").value; sendSettings(); });
 $("work-range").addEventListener("input", () => { $("work_size").value = $("work-range").value; sendSettings(); });
 $("background-pick").addEventListener("input", () => { $("background").value = $("background-pick").value; sendSettings(); });
-for (const r of document.querySelectorAll("input[name=frames]")) {
-  r.addEventListener("change", async () => {
-    if (st && st.has_work && !(await ask("switch-frames", "Switching this clears the shapes of every frame. Go on?"))) {
-      fillSettings(st.settings);
-      lastEdit = 0;
-      fillSettings(st.settings);
-      return;
-    }
-    // Status updates (many per second while a video plays) refill the panel
-    // while the question is open and can flip the radio back. Use the choice
-    // that was clicked.
-    r.checked = true;
-    sendSettings();
-  });
-}
+$("frames").addEventListener("change", async () => {
+  // Status updates (many per second while a video plays) refill the panel
+  // while the question is open and can flip the menu back. Keep the choice
+  // that was picked.
+  const picked = $("frames").value;
+  if (st && st.has_work && !(await ask("switch-frames", "Switching this clears the shapes of every frame. Go on?"))) {
+    lastEdit = 0;
+    fillSettings(st.settings);
+    return;
+  }
+  $("frames").value = picked;
+  sendSettings();
+});
 
 // ---------------------------------------------------------------- upload
 
-async function upload(file) {
+async function upload(file, mask = false) {
   if (!file) return;
   if (st && st.render) { tell("A render is running. Cancel it first."); return; }
+  if (mask && SAVE_FILE.test(file.name)) { tell("A save file cannot be a mask."); return; }
   if (SAVE_FILE.test(file.name)) return openSave(file);
   // A PNG or SVG exported by this program holds the recipe it was made with.
   // Opening it asks whether to use that recipe too. (Load in the panel
   // puts a recipe on the current picture without opening the file.)
-  const recipe = await recipeIn(file);
+  const recipe = mask ? null : await recipeIn(file);
   let withRecipe = false;
   if (recipe) {
     if (/\.svg$/i.test(file.name) || file.type === "image/svg+xml") {
@@ -472,9 +479,9 @@ async function upload(file) {
     if (pick === "no") return;
     withRecipe = pick === "yes";
   }
-  if (st && st.has_work && st.kind === "video" && !(await ask("load-file", "Loading a new file throws away the work on this video. Go on?"))) return;
+  if (!mask && st && st.has_work && st.kind === "video" && !(await ask("load-file", "Loading a new file throws away the work on this video. Go on?"))) return;
   const xhr = new XMLHttpRequest();
-  xhr.open("POST", "/upload?name=" + encodeURIComponent(file.name));
+  xhr.open("POST", "/upload?name=" + encodeURIComponent(file.name) + (mask ? "&mask=1" : ""));
   xhr.upload.onprogress = (e) => {
     if (e.lengthComputable) showBusy(`Uploading ${file.name}`, e.loaded / e.total);
   };
@@ -517,10 +524,25 @@ async function showFolder(dir) {
   $("browser-where").textContent = d.shown;
   $("browser-up").disabled = !d.up;
   $("browser-up").onclick = () => showFolder(d.up);
-  const row = (cls, name, size, act) => {
+  // `pic`: the file for the small picture at the start of the row. Folders
+  // and save files get an empty box, so the names line up.
+  const row = (cls, name, size, act, pic = null) => {
     const li = document.createElement("li");
     li.className = cls;
     li.tabIndex = 0;
+    if (cls !== "note") {
+      const box = document.createElement("span");
+      box.className = "t";
+      if (pic && !SAVE_FILE.test(name)) {
+        const img = document.createElement("img");
+        img.loading = "lazy";   // only rows scrolled into view ask for a picture
+        img.alt = "";
+        img.onerror = () => img.remove();
+        img.src = `/thumb?path=${encodeURIComponent(pic.path)}&t=${pic.changed}`;
+        box.append(img);
+      }
+      li.append(box);
+    }
     const n = document.createElement("span");
     n.className = "n";
     n.textContent = name;
@@ -537,10 +559,10 @@ async function showFolder(dir) {
   };
   for (const f of d.folders) row("folder", f.name, null, () => showFolder(f.path));
   for (const f of d.files) {
-    if (finding && SAVE_FILE.test(f.name)) continue;
+    if ((finding || masking) && SAVE_FILE.test(f.name)) continue;
     // Picking a folder: the files are shown so the user sees what is there.
-    if (picking) row("file dim", f.name, f.size, () => {});
-    else row("file", f.name, f.size, () => openPath(f.path, f.name));
+    if (picking) row("file dim", f.name, f.size, () => {}, f);
+    else row("file", f.name, f.size, () => openPath(f.path, f.name), f);
   }
   if (!d.folders.length && !d.files.length) row("note", "No pictures, videos or folders here.", null, () => {});
   list.scrollTop = 0;
@@ -548,8 +570,26 @@ async function showFolder(dir) {
 // `find`: { save, name } when the user looks for the moved source of a
 // save file. Picking a file then opens the save with that file.
 let finding = null;
+let masking = false;         // the file browser picks a mask (see "Load mask")
+let uploadMask = false;      // the next picked files are a mask
+function openMaskBrowser() {
+  openBrowser();
+  masking = true;
+  $("browser-find").hidden = false;
+  $("browser-find").textContent = "Click a mask video or picture. For an image sequence, open its folder, then press Use this folder.";
+  $("browser-here").textContent = "Use this folder";
+  $("browser-here").hidden = false;
+  $("browser-close").className = "";
+}
+async function openMask(path) {
+  masking = false;
+  $("browser").close();
+  const r = await fetch("/mask-open?path=" + encodeURIComponent(path), { method: "POST" });
+  if (!r.ok) tell((await r.text()) || "Could not open the mask.");
+}
 function openBrowser(find = null) {
   finding = find;
+  masking = false;
   browserMode(false);
   $("browser-find").hidden = !find;
   $("browser-find").textContent = find ? `Find ${find.name}, then click it.` : "";
@@ -565,11 +605,11 @@ function browserMode(pick) {
   $("browser-close").className = pick ? "" : "primary";
 }
 $("browser").addEventListener("close", () => {
-  setTimeout(() => { finding = null; }, 0);
+  setTimeout(() => { finding = null; masking = false; }, 0);
   if (picking) { const p = picking; picking = null; p.done(null); }   // Esc or Cancel
 });
 $("browser-close").onclick = () => $("browser").close();
-$("browser-upload").onclick = () => { $("browser").close(); $("file").click(); };
+$("browser-upload").onclick = () => { uploadMask = masking; $("browser").close(); $("file").click(); };
 
 // ------------------------------------------------------- output folders
 // Save, Export and Render each write into their own folder on the computer
@@ -587,6 +627,7 @@ function setFolder(kind) {
 function pickFolder(kind, remember = false) {
   return new Promise((done) => {
     finding = null;
+    masking = false;
     picking = { kind, done };
     browserMode(true);
     $("browser-find").hidden = false;
@@ -605,6 +646,7 @@ function endPick(result) {
   if (p) p.done(result);
 }
 $("browser-here").onclick = () => {
+  if (masking) return openMask(browseDir);
   if (!picking) return;
   const f = { path: browseDir, shown: browseShown };
   if ($("browser-remember").checked) { localStorage.setItem("folder-" + picking.kind, JSON.stringify(f)); showFolders(); }
@@ -695,6 +737,7 @@ function showFolders() {
 }
 showFolders();
 async function openPath(path, name) {
+  if (masking) return openMask(path);
   const find = finding;
   $("browser").close();
   if (find) return openSave(find.save, { source: path, asked: true });
@@ -711,12 +754,12 @@ const PICTURE = /\.(png|jpe?g|webp|bmp|tiff?|tga|heic|heif|avif|qoi|ppm|pnm|exr|
 
 // Files the user picked or dropped, as { file, path } with the path inside
 // a dropped folder.
-function uploadMany(items) {
+function uploadMany(items, mask = false) {
   if (!items.length) return;
-  if (items.length === 1) return upload(items[0].file);
+  if (items.length === 1) return upload(items[0].file, mask);
   const pics = items.filter((it) => PICTURE.test(it.file.name));
-  if (pics.length >= 2) return uploadSequence(pics);
-  if (pics.length === 1) return upload(pics[0].file);
+  if (pics.length >= 2) return uploadSequence(pics, mask);
+  if (pics.length === 1) return upload(pics[0].file, mask);
   localError = "Drop one video, or two or more pictures for an image sequence.";
   render();
 }
@@ -729,9 +772,9 @@ function sequenceName(pics) {
   return parts.length > 1 ? parts[parts.length - 2] : "sequence";
 }
 
-async function uploadSequence(pics) {
+async function uploadSequence(pics, mask = false) {
   if (st && st.render) { tell("A render is running. Cancel it first."); return; }
-  if (st && st.has_work && st.kind === "video" && !(await ask("load-pictures", "Loading new pictures throws away the work on this video. Go on?"))) return;
+  if (!mask && st && st.has_work && st.kind === "video" && !(await ask("load-pictures", "Loading new pictures throws away the work on this video. Go on?"))) return;
   // Order by name, with numbers compared as numbers: 2 comes before 10.
   pics.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }));
   const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -756,7 +799,7 @@ async function uploadSequence(pics) {
   }
   await Promise.all([worker(), worker(), worker(), worker()]);
   if (!failed) {
-    const r = await fetch(`/sequence?id=${id}&name=${encodeURIComponent(name)}`, { method: "POST" }).catch((e) => ({ ok: false, text: async () => e.message }));
+    const r = await fetch(`/sequence?id=${id}&name=${encodeURIComponent(name)}${mask ? "&mask=1" : ""}`, { method: "POST" }).catch((e) => ({ ok: false, text: async () => e.message }));
     if (!r.ok) failed = await r.text();
   }
   hideBusy();
@@ -779,11 +822,85 @@ async function readEntry(entry, out) {
 }
 
 $("pick-browse").onclick = () => openBrowser();
-$("pick").onclick = () => $("file").click();
+$("pick").onclick = () => { uploadMask = false; $("file").click(); };
 $("pick-folder").onclick = () => $("folder").click();
 $("open").onclick = () => openBrowser();
+
+// ---------------------------------------------------------------- camera
+// Live camera: the page grabs frames from the camera of this device at the
+// chosen frame rate and sends each as a JPEG to /camera. The program paints
+// each new frame on top of the picture so far. Browsers allow the camera
+// only on localhost or https, so not over plain http from a phone.
+const cam = { stream: null, video: null, canvas: null, timer: 0, seen: false, starting: false, gen: 0 };
+const CAM_SIZE = 640; // longest side of a sent frame
+
+async function startCamera() {
+  if (cam.stream || cam.starting) return;
+  if (st && st.render) { tell("A render is running. Cancel it first."); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    tell("The browser blocks the camera on this address. The camera works only on http://localhost (on the computer the program runs on, or through an SSH tunnel) or on https.");
+    return;
+  }
+  cam.starting = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.srcObject = stream;
+    await v.play();
+    // The camera is unplugged or another program takes it.
+    stream.getVideoTracks().forEach((t) => (t.onended = () => { if (cam.stream === stream) stopCamera(); }));
+    Object.assign(cam, { stream, video: v, seen: false });
+  } catch (e) {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    tell(`Could not open the camera: ${e.message || e.name}`);
+    return;
+  } finally {
+    cam.starting = false;
+  }
+  camLoop(++cam.gen);
+  render();
+}
+
+function stopCamera() {
+  clearTimeout(cam.timer);
+  cam.gen++;
+  if (cam.stream) cam.stream.getTracks().forEach((t) => t.stop());
+  cam.stream = null;
+  cam.video = null;
+  render();
+}
+
+// Sends one frame, then waits for the rest of the frame time. A slow answer
+// lowers the frame rate instead of piling frames up. `gen` stops an old loop
+// that is still waiting when the camera is stopped and started again.
+async function camLoop(gen) {
+  if (gen !== cam.gen || !cam.stream) return;
+  const t0 = performance.now();
+  const v = cam.video;
+  if (v.videoWidth) {
+    const k = Math.min(1, CAM_SIZE / Math.max(v.videoWidth, v.videoHeight));
+    const c = cam.canvas || (cam.canvas = document.createElement("canvas"));
+    c.width = Math.round(v.videoWidth * k);
+    c.height = Math.round(v.videoHeight * k);
+    c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+    const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
+    // "start" until the status shows the camera picture: only such a frame
+    // may replace the file that is loaded.
+    const url = cam.seen ? "/camera" : "/camera?start=1";
+    try { if (blob && gen === cam.gen) await fetch(url, { method: "POST", body: blob }); } catch (e) { /* the connection is down; try again next frame */ }
+  }
+  if (gen !== cam.gen || !cam.stream) return;
+  const fps = Math.min(60, Math.max(1, +$("cam-fps").value || 30));
+  cam.timer = setTimeout(() => camLoop(gen), Math.max(0, 1000 / fps - (performance.now() - t0)));
+}
+
+$("pick-camera").onclick = () => startCamera();
+$("camera").onclick = () => (cam.stream ? stopCamera() : startCamera());
 const fromInput = (input) => Array.from(input.files, (file) => ({ file, path: file.webkitRelativePath || file.name }));
-$("file").onchange = () => { uploadMany(fromInput($("file"))); $("file").value = ""; };
+$("file").onchange = () => { uploadMany(fromInput($("file")), uploadMask); uploadMask = false; $("file").value = ""; };
 $("folder").onchange = () => { uploadMany(fromInput($("folder"))); $("folder").value = ""; };
 const view = $("view");
 document.addEventListener("dragover", (e) => { e.preventDefault(); view.classList.add("dragover"); });
@@ -806,7 +923,7 @@ document.addEventListener("drop", async (e) => {
 
 // --------------------------------------------------------------- buttons
 
-$("play").onclick = () => send({ t: st && st.playing ? "pause" : "play" });
+$("play").onclick = () => { closeSlot(); send({ t: st && st.playing ? "pause" : "play" }); };
 
 $("pause-build").onclick = () => send({ t: st && st.build_paused ? "resume_build" : "pause_build" });
 
@@ -909,10 +1026,15 @@ hold.addEventListener("pointercancel", () => showOriginal(false));
 hold.addEventListener("contextmenu", (e) => e.preventDefault());
 
 // ----------------------------------------------------------------- slots
-// Snapshot keeps the picture on screen, the settings and the painted area
-// in a slot on this page (lost on reload). Clicking a slot, or pressing its
-// number key, shows its picture and puts its settings back. The same key,
-// a click on the same slot, or Esc goes back to the live picture.
+// Snapshot keeps the picture on screen in a slot on this page (lost on
+// reload), with the settings in the panel, the recipe (settings, keyframes,
+// painted areas), the seed in use and the number of shapes. Clicking a slot,
+// or pressing its number key, only shows it: the panel shows its settings
+// greyed out and the live settings are not touched. The same key, a click
+// on the same slot, or Esc goes back to the live picture. Right-click on a
+// slot: "Apply settings to workspace" puts its recipe and seed into the live
+// work; a still picture builds again up to the same number of shapes and
+// pauses there, so it can be exported as the slot shows it.
 const SLOTS = 8;
 const slots = new Array(SLOTS).fill(null);
 let viewing = -1;            // slot on screen, -1 = the live picture
@@ -925,29 +1047,42 @@ function drawSlots() {
     if (!s) return;
     const b = document.createElement("div");
     b.className = "slot" + (i === viewing ? " on" : "");
-    b.title = `Slot ${i + 1}: ${s.label}. Click or press ${i + 1} to view it and use its settings.`;
+    b.title = `Slot ${i + 1}: ${s.label}. Click or press ${i + 1} to look at it. Right-click to use its settings.`;
     b.innerHTML = `<span class="slot-num">${i + 1}</span><img alt=""><button class="slot-x" title="Empty this slot">&times;</button>`;
     b.querySelector("img").src = s.url;
     b.onclick = () => openSlot(i);
+    b.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFieldMenu([[["Apply settings to workspace", () => applySlot(i), false]],
+                     [["Empty this slot", () => emptySlot(i), false]]], e.clientX, e.clientY);
+    };
     b.querySelector(".slot-x").onclick = (e) => { e.stopPropagation(); emptySlot(i); };
     bar.append(b);
   });
   const v = $("slot-view");
   if (viewing >= 0) { v.src = slots[viewing].url; v.hidden = false; } else v.hidden = true;
+  const look = viewing >= 0;
+  document.body.classList.toggle("looking", look);
+  for (const id of ["panel-body", "panel-foot", "settings-save", "settings-load"]) $(id).inert = look;
 }
 
-function snapshot() {
+async function snapshot() {
   if (!st || !st.ready || !picBlob) return;
+  if (slots.indexOf(null) < 0) { tell(`All ${SLOTS} slots are full. Empty one with its × first.`); return; }
+  // Taken before the wait below, so the slot holds what was on screen.
+  const blob = picBlob, settings = readSettings(), image = st.kind === "image";
+  const shapes = image ? shownHead() : null, seed = st.seed || "", name = st.name;
+  const label = st.video ? `frame ${st.video.view + 1}` : "picture";
+  let recipe = null;
+  try {
+    const r = await fetch("/recipe");
+    if (r.ok) recipe = await r.json();
+  } catch (e) { /* kept without a recipe: Apply then uses the settings only */ }
   const i = slots.indexOf(null);
-  if (i < 0) { tell(`All ${SLOTS} slots are full. Empty one with its × first.`); return; }
-  let mask = null;
-  if (maskData) {
-    mask = document.createElement("canvas");
-    mask.width = maskData.width; mask.height = maskData.height;
-    mask.getContext("2d").drawImage(maskData, 0, 0);
-  }
-  slots[i] = { url: URL.createObjectURL(picBlob), settings: readSettings(), mask,
-               invert: $("mask-invert").checked, label: st.video ? `frame ${st.video.view + 1}` : "picture" };
+  if (i < 0) return;
+  settings.seed = seed;
+  slots[i] = { url: URL.createObjectURL(blob), settings, recipe, seed, shapes, image, name, label };
   drawSlots();
 }
 
@@ -955,30 +1090,55 @@ function emptySlot(i) {
   if (!slots[i]) return;
   URL.revokeObjectURL(slots[i].url);
   slots[i] = null;
-  if (viewing === i) viewing = -1;
-  drawSlots();
+  if (viewing === i) closeSlot();
+  else drawSlots();
 }
 
-function closeSlot() { if (viewing >= 0) { viewing = -1; drawSlots(); } }
+// Back to the live picture: the panel shows the live settings again.
+function closeSlot() {
+  if (viewing < 0) return;
+  viewing = -1;
+  drawSlots();
+  if (st && st.settings) { lastEdit = 0; fillSettings(st.settings); if (st.keys) drawKeyDots(); }
+}
 
-async function openSlot(i) {
+function openSlot(i) {
   const s = slots[i];
   if (!s) return;
   if (viewing === i) { closeSlot(); return; }
-  if (st && st.render) { tell("A render is running. Cancel it first."); return; }
-  if (!(await ask("slot-load", `Viewing slot ${i + 1} replaces your current settings and painted area with the ones saved in the slot. Go on?`, "OK"))) return;
-  if ((await applySettings(s.settings)) === "cancel") return;
-  maskData = null;
-  if (s.mask) {
-    maskData = document.createElement("canvas");
-    maskData.width = s.mask.width; maskData.height = s.mask.height;
-    maskData.getContext("2d").drawImage(s.mask, 0, 0);
-  }
-  $("mask-invert").checked = s.invert;
-  sendMask();
-  drawOverlay();
+  if (maskOn) setMaskOn(false);
+  closeFieldMenu();
   viewing = i;
   drawSlots();
+  lastEdit = 0;
+  fillSettings(s.settings);
+}
+
+// Puts a slot's recipe and seed into the live work. A still picture starts
+// again and builds up to the slot's number of shapes, then pauses.
+async function applySlot(i) {
+  const s = slots[i];
+  if (!s || !st || !st.ready) return;
+  if (st.render) { tell("A render is running. Cancel it first."); return; }
+  const image = st.kind === "image";
+  if (s.name !== st.name &&
+      !(await popup(`Slot ${i + 1} was made on ${s.name}. Use its settings on ${st.name}? The picture will look different.`, { ok: "Use the settings" }))) return;
+  const what = image
+    ? `This replaces your settings, keyframes and painted area with the ones in slot ${i + 1}, and builds the picture again up to ${s.shapes} shapes. Go on?`
+    : `This replaces your settings and painted area with the ones in slot ${i + 1}. Go on?`;
+  if (!(await ask("slot-apply", what))) return;
+  const r = s.recipe ? JSON.parse(JSON.stringify(s.recipe)) : { settings: { ...s.settings } };
+  r.settings = r.settings || {};
+  // The same seed makes the same shapes again.
+  if (s.seed) r.settings.seed = s.seed;
+  const cur = readSettings();
+  if (!image && ("build_on" in r.settings || "reuse" in r.settings) && (!!r.settings.build_on !== cur.build_on || !!r.settings.reuse !== cur.reuse) && st.has_work &&
+      !(await ask("switch-frames", "These settings switch how video frames are built. That clears the shapes of every frame. Go on?"))) return;
+  closeSlot();
+  lastEdit = 0;
+  const msg = { t: "recipe", r };
+  if (image && s.image && s.shapes != null) msg.play_to = s.shapes;
+  send(msg);
 }
 
 $("snapshot").onclick = snapshot;
@@ -1020,6 +1180,7 @@ function keyNear(e) {
   return best;
 }
 tl.addEventListener("pointerdown", (e) => {
+  closeSlot();
   tl.setPointerCapture(e.pointerId);
   if (inKeyLane(e)) {
     // Pressing on a diamond picks it up. A drag moves it. The playhead
@@ -1121,7 +1282,8 @@ addKeyDot("mask", $("mask-row").querySelector(".pair"), true);
 function drawKeyDots() {
   document.body.classList.toggle("has-keys", st.kind === "image" && !!st.ready);
   for (const f of Object.keys(keyDots)) {
-    let state = keyState(f);
+    // Looking at a slot: the live keyframes do not belong to the values shown.
+    let state = viewing >= 0 ? "" : keyState(f);
     if (state === "anim" && f !== "mask" && String(Number(panelValue(f)) || panelValue(f)) !== String(Number(st.keys.values[f]) || st.keys.values[f])) state = "changed";
     keyDots[f].classList.toggle("on", state === "on");
     keyDots[f].classList.toggle("anim", state === "anim");
@@ -1150,7 +1312,8 @@ function syncKeyMask() {
       for (let i = 0; i < m.bits.length; i++) img.data[i * 4 + 3] = m.bits[i] === "1" ? 255 : 0;
       g.putImageData(img, 0, 0);
     }
-    $("mask-invert").checked = false;
+    if (maskFileOn) paintInvert = false;
+    else $("mask-invert").checked = false;
     drawOverlay();
   }).catch(() => {});
 }
@@ -1218,7 +1381,7 @@ document.addEventListener("keydown", (e) => {
   if (e.target.closest && e.target.closest("input:not([type=checkbox]), select, textarea")) return;
   e.preventDefault();
   const v = st.video;
-  const last = st.settings.build_on ? Math.min(v.frames - 1, v.frontier) : v.frames - 1;
+  const last = st.settings.build_on || st.settings.reuse ? Math.min(v.frames - 1, v.frontier) : v.frames - 1;
   // Held key: count from the last frame asked for, not the last one shown.
   const now = Date.now();
   const from = now - keyTime < 500 ? keyFrame : v.view;
@@ -1297,8 +1460,15 @@ function render() {
   const rendering = !!st.render;
   const isVideo = st.kind === "video";
   const s = st.settings;
+  // Another file was loaded while the camera ran: stop the camera.
+  if (st.camera) cam.seen = true;
+  else if (cam.seen && cam.stream) stopCamera();
+  $("cam-bar").hidden = !cam.stream;
+  $("camera").textContent = cam.stream ? "Stop camera" : "Camera";
+  $("camera").disabled = rendering;
   setFormatOptions(isVideo ? "video" : "image");
-  fillSettings(s);
+  // Looking at a slot: the panel shows the slot's settings.
+  fillSettings(viewing >= 0 && slots[viewing] ? slots[viewing].settings : s);
 
   view.classList.toggle("empty", !st.ready);
   $("drop-hint").hidden = !!st.ready || !!st.loading;
@@ -1316,11 +1486,11 @@ function render() {
   $("play").disabled = !ready || rendering;
   $("play").textContent = st.playing ? "Pause" : "Play";
   const pb = $("pause-build");
-  pb.hidden = !(ready && isVideo && s.build_on);
+  pb.hidden = !(ready && isVideo && (s.build_on || s.reuse));
   pb.disabled = !(st.video && (st.video.frontier < st.video.frames || rendering));
   pb.textContent = st.build_paused ? "Resume building" : "Pause building";
   $("hold-original").disabled = !ready;
-  $("snapshot").disabled = !ready;
+  $("snapshot").disabled = !ready || viewing >= 0;
   const sf = $("save-frame");
   sf.hidden = !(st.ready && isVideo);
   sf.disabled = !ready || rendering || savingFrame;
@@ -1331,10 +1501,10 @@ function render() {
   if (st.ready) {
     const parts = [`shapes ${st.shapes}/${s.count}`];
     if (st.score != null) parts.push(`score ${st.score.toFixed(4)}`);
-    if (st.matched != null) parts.push(`match ${Math.floor(st.matched)}%` + (st.stop_score == null ? "" : st.stop_floor ? ` (flat picture: stops at score ${st.stop_score.toFixed(3)})` : ` (stop at ${s.stop_match}%)`));
+    if (st.matched != null) parts.push(`match ${Math.floor(st.matched)}%` + (st.stop_score == null || (isVideo && s.reuse && s.reuse_add === "fixed") ? "" : st.stop_floor ? ` (flat picture: stops at score ${st.stop_score.toFixed(3)})` : ` (stop at ${s.stop_match}%)`));
     if (st.time != null && st.shapes > 0) parts.push(`time ${buildTime(st.time)}`);
     if (isVideo) parts.push(`frame ${st.video.view + 1}/${st.video.frames}`);
-    if (isVideo && s.build_on && st.video.frontier < st.video.frames) parts.push(st.build_paused ? `paused at frame ${st.video.frontier + 1}` : `building frame ${st.video.frontier + 1}`);
+    if (isVideo && (s.build_on || s.reuse) && st.video.frontier < st.video.frames) parts.push(st.build_paused ? `paused at frame ${st.video.frontier + 1}` : `building frame ${st.video.frontier + 1}`);
     if (isVideo && st.video.loop_prep) parts.push(st.video.pass2_next < st.video.frames
       ? `building the loop: frame ${st.video.pass2_next + 1}/${st.video.frames}` : "preparing the loop");
     info = parts.join("  ·  ");
@@ -1343,7 +1513,8 @@ function render() {
 
   const stillLine = st.kind === "image" && !!st.ready;
   if (localHead !== null && !seeking && (!stillLine || st.keys.head === localHead || Date.now() - localHeadTime > 1000)) localHead = null;
-  $("timeline-row").hidden = !(isVideo || stillLine);
+  // Camera: the shape list starts again with each frame, so there is no timeline.
+  $("timeline-row").hidden = !(isVideo || stillLine) || !!st.camera;
   tl.classList.toggle("still", stillLine);
   if (!stillLine) tl.style.cursor = "";
   drawKeyDots();
@@ -1369,9 +1540,19 @@ function render() {
   for (const el of $("panel").querySelectorAll("input, select")) {
     el.disabled = rendering;
   }
+  showMaskFile();
   $("video-mode").hidden = !isVideo;
   $("realtime-row").hidden = !(isVideo && s.build_on);
+  $("bg-save-row").hidden = !(isVideo && (s.build_on || s.reuse));
   $("loop-row").hidden = !(isVideo && s.build_on);
+  $("reuse-add-row").hidden = !(isVideo && s.reuse);
+  $("reuse-nudge-row").hidden = !(isVideo && s.reuse);
+  const fixedNew = isVideo && s.reuse && $("reuse_add").value === "fixed";
+  $("reuse-new-row").hidden = !fixedNew;
+  // Reuse with a fixed number: frames stop at a set number of shapes, not at a match.
+  $("stop_match").disabled = rendering || fixedNew;
+  $("stop_floor").disabled = rendering || fixedNew;
+  $("min_count").disabled = rendering || fixedNew;
   $("fps-row").hidden = !(isVideo && st.video.sequence);
   $("custom-size").hidden = $("out_preset").value !== "custom";
   $("frame-opts").hidden = !$("export_fmt").value.endsWith("-seq");
@@ -1469,42 +1650,71 @@ connect();
 // ---- Help boxes ------------------------------------------------------------
 // Rest the mouse on a setting for a moment and a box about it opens beside
 // the panel. Each entry: [title, what it does] or, for a number, [title, what
-// it does, what higher means, what lower means].
+// it does, what higher means, what lower means]. "What it does" can also be
+// a list, for a setting with several choices: plain text becomes a paragraph,
+// and a [choice, text] pair becomes a line of its own with the choice in color.
 const TIPS = {
-  count: ["Shapes","How many shapes make up the picture. For a video, this is the number per frame. With \"build on\", it is the number of new shapes that each frame adds.","Closer to the photo, but slower.","Bolder and more abstract."],
-  stop_match: ["Stop at match","Each picture stops as soon as this much of it is matched, or at the Shapes number. 0% is a flat canvas in the picture's average color, 100% is the original. The status line shows the match of the picture on screen. Off: every frame gets the same number of shapes. On: every frame ends up equally finished, so simple frames use few shapes and take little time, and detailed frames use many. A dark frame counts the same as a bright one. A nearly flat frame stops early, so shapes do not chase noise. Try 70. Empty: off.","Takes more time, mostly on detailed frames. The last few percent cost the most shapes.","Stops sooner. Detailed frames save the most time."],
+  count: ["Shapes","How many shapes make up the picture. For a video, this is the number per frame. With BUILD, it is the number of new shapes that each frame adds.","Closer to the photo, but slower.","Bolder and more abstract."],
+  stop_match: ["Stop at match",["Each picture stops as soon as this much of it is matched, or at the Shapes number. 0% is a flat canvas in the picture's average color, 100% is the original. The status line shows the match of the picture on screen. Try 70. Not used by video REUSE with a fixed number of new shapes.",
+    ["Off (empty)","Every frame gets the same number of shapes."],
+    ["On","Every frame ends up equally finished, so simple frames use few shapes and take little time, and detailed frames use many. A dark frame counts the same as a bright one. A nearly flat frame stops early, so shapes do not chase noise."]],"Takes more time, mostly on detailed frames. The last few percent cost the most shapes.","Stops sooner. Detailed frames save the most time."],
   stop_floor: ["Lowest score","Stop at match never asks a picture for a score below this number. It is in the score units of the status line. It is for dark or nearly flat frames: their last bit of contrast is mostly grain, and shapes cannot match grain. To set it, watch the score on such a frame and type a number near the score where it looks finished. The number means something else for each Score choice, so check it after you switch. It does nothing when Stop at match is empty. 0: off.","Dark or nearly flat frames stop sooner and can look emptier.","Dark or nearly flat frames get more shapes. Too low, and shapes chase grain."],
-  min_count: ["Fewest shapes","Least shapes a picture gets before Stop at match may end it. It does nothing when Stop at match is empty. With \"build on\", it keeps a still scene from freezing.","Still or nearly flat frames keep changing.","Pictures stop earlier."],
+  min_count: ["Fewest shapes","Least shapes a picture gets before Stop at match may end it. It does nothing when Stop at match is empty. With BUILD, it keeps a still scene from freezing.","Still or nearly flat frames keep changing.","Pictures stop earlier."],
   mode: ["Mode","The kind of shape used. Combo picks the best kind for each new shape."],
   "alpha-range": ["Alpha","How see-through each shape is. 255 is solid. 0: the program picks a value for each shape."],
   background: ["Background","Color of the canvas under the first shape. Empty: the average color of the picture. Restart to apply."],
   "work-range": ["Working size","Size the picture is shrunk to while the program searches (long side, in pixels). The final picture is drawn again at the output size. Restart to apply.","Finds finer detail, but slower.","Faster, but rougher."],
   out_preset: ["Output size","Size of the exported picture or video. Shapes are drawn again at this size, so a big output stays sharp. Custom: the picture fits inside the width and height you type and keeps its shape."],
   repeat: ["Extra shapes per step","After each new shape, tries to add up to this many more by nudging it. It stops early when an extra shape does not help. 0: off.","Many shapes faster, but the extra ones are a bit worse.","Slower, but better shapes."],
-  "video-mode": ["Video frames","Fresh: each frame starts empty, and the shapes jump around. Build on: new shapes go over the previous frame, so the picture changes smoothly."],
+  frames: ["Mode",["How each frame of a video starts.",
+    ["FRESH","Each frame starts empty, and the shapes jump around."],
+    ["BUILD","New shapes go over the previous frame, so the picture changes smoothly."],
+    ["REUSE","Each frame starts with the previous frame's shapes. Each one gets a new color, and the ones that no longer help are left out. Then new shapes are added."]]],
+  reuse_add: ["New shapes",["What REUSE adds after the reused shapes.",
+    ["Top up","New shapes until the frame has Shapes again."],
+    ["A fixed number","The same number of new shapes on every frame. Then at most Shapes minus that number are reused, the ones that help most."]]],
+  reuse_nudge: ["Move reused shapes to fit","Each reused shape first tries small moves, so it follows the motion in the video. Off: the shapes stay where they were, and only their colors change.","The picture keeps up with the motion.","Faster, but the picture slowly gets worse when things move."],
+  reuse_new: ["New shapes per frame","How many new shapes each frame adds after the reused ones.","The video follows the motion better, but slower.","Faster and steadier, but slow to follow the motion."],
   realtime: ["Build in real time","Each frame gets shapes only for as long as it lasts in the video, so Shapes becomes the most a frame may get. A frame that reaches Shapes or Stop at match early waits for its time. A faster computer builds more shapes per frame. The result is different each time, even with the same seed."],
+  bg_save: ["Save pictures in the background","The program saves a small picture of every finished frame, so you can play and scrub the video. On: a helper saves them while the next frame is already being built. With \"Build in real time\", each frame then gets more shapes. Without it, the build ends sooner. Off: building stops for a moment after each frame. You can switch it at any time."],
   loop_video: ["Loop video","Makes the end of the video join up with the start. Every frame is built a second time, and the first frame starts from the last picture. This takes as long as the first build."],
   "rules-box": ["Shape rules","Rules that every new shape must follow. They only affect shapes found from now on. Press Restart to see them on the whole picture."],
-  c_angle: ["Direction","Which way shapes lean. One angle: all the same. Steps: only a few angles. Point at a spot: shapes aim at it, like rays. Rings around a spot: shapes run around it. Only affects rotated rectangles, rotated ellipses and curves."],
+  c_angle: ["Direction",["Which way shapes lean. Only affects rotated rectangles, rotated ellipses and curves.",
+    ["Any","Shapes lean any way."],
+    ["One angle","All the same."],
+    ["Steps","Only a few angles."],
+    ["Point at a spot","Shapes aim at it, like rays."],
+    ["Rings around a spot","Shapes run around it."]]],
   c_angle_step: ["Step","Degrees between the allowed angles, counted from Angle.","Fewer allowed directions, a tidy woven look.","More allowed directions, closer to free."],
   c_angle_deg: ["Angle","Direction of the long side of every shape. 0 is flat, 90 is upright. In Steps mode, it is the angle that the steps start from."],
-  "mask-invert": ["Invert","Swaps the painted and unpainted areas. It does nothing when nothing is painted."],
+  "mask-invert": ["Invert","Swaps the painted and unpainted areas, or the white and black of a loaded mask. It does nothing when nothing is painted or loaded."],
   c_min_size: ["Smallest size","The long side of each shape is at least this (% of the picture's long side). With \"Small shapes here, big elsewhere\" and a painted area, it is the largest size in the painted area instead. 0: off.","Bold poster look, no small details.","Allows fine detail."],
   c_max_size: ["Largest size","The long side of each shape is at most this (% of the picture's long side). With \"Small shapes here, big elsewhere\" and a painted area, it is the size of the shapes outside the painted area instead. 0: off.","Big, blocky shapes.","Confetti look, needs many more shapes to fill the picture."],
   c_shrink: ["Shrink as shapes are added","The largest allowed size falls from Largest size to Smallest size by the last shape: big shapes first, fine detail last. If Smallest size is off, it ends at 2%. If Largest size is off, it starts at the full picture. For a video, it starts again on every frame. When Stop at match ends a picture early, the smallest size is not reached."],
   c_min_ratio: ["At least this long","Each shape is at least this many times longer than wide. Only affects rectangles and ellipses, plain and rotated. 1 or less: off.","Thinner strokes.","Chunkier shapes."],
   c_max_ratio: ["At most this long","No shape is more than this many times longer than wide. 1: only squares or round ellipses. Only affects rectangles and ellipses, plain and rotated. 0: off.","More stretched shapes allowed.","Closer to square."],
   c_grid: ["Grid cells","Shapes snap to a grid with this many cells along the picture's long side. Rectangles fill whole cells. Circles, ellipses and rotated rectangles sit in the middle of a cell. The corners of triangles and polygons, and the points of curves, go to grid crossings. 0: off.","Finer mosaic.","Coarser, blockier."],
-  c_area: ["Painted area means","What the area you paint does. Only place shapes here: the middle and the edges of each new shape must be inside the painted area. Small shapes here, big elsewhere: in the painted area, shapes are at most Smallest size. In the rest, they are from half of Largest size up to Largest size. The size changes softly at the edge of the area. A size that is off counts as 3% (small) or 20% (big)."],
+  c_area: ["Painted area means",["What the area you paint does.",
+    ["Only place shapes here","The middle and the edges of each new shape must be inside the painted area."],
+    ["Small shapes here, big elsewhere","In the painted area, shapes are at most Smallest size. In the rest, they are from half of Largest size up to Largest size. The size changes softly at the edge of the area. A size that is off counts as 3% (small) or 20% (big)."]]],
   "mask-paint": ["Paint area","Paint the area that \"Painted area means\" uses. It affects new shapes at once. Press Restart to see it on the whole picture. Nothing painted: no limit. The area is not saved with the settings. It is cleared when the page reloads or when a picture of another shape is loaded."],
+  "mask-load": ["Load mask","Use a black and white video, a folder of pictures, or one picture as the area. White is the painted area, black is the rest. Video frame 1 uses mask 1, frame 2 uses mask 2, and so on. After the last mask there is no limit. It replaces the painted area until you remove it. It affects new shapes at once; press Restart to use it on every frame. In \"Reuse\" mode, shapes that are outside the new mask are dropped. In \"Build on\" mode they stay, so moving things leave a trail."],
   seq_fps: ["Frame rate","Pictures shown each second.","Faster playback, shorter video.","Slower playback, longer video."],
   chains: ["Chains","Searches that run side by side for each new shape. The best one wins.","Better shapes, but slower.","Faster, but rougher shapes."],
   random: ["Random tries per chain","Random shapes each chain looks at before it starts to improve the best one.","Better starting point, but slower.","Faster."],
   age: ["Age","Failed changes in a row before a chain gives up. It counts single changes, not rounds: with 64 mutations per round, an age of 100 ends a chain after 2 rounds without gain.","More polished shapes, but slower.","Faster, but rougher shapes."],
   k: ["Mutations per round","Small changes each chain tries at once in each round. The best one is kept if it helps. Age counts these changes, so with a higher value a chain gives up after fewer rounds.","Picks from more changes each round. The graphics card checks them together, so it costs little extra time.","Fewer changes per round, so a chain takes smaller steps."],
-  metric: ["Score","How the gap to the original is measured. Squared gaps: big mistakes count most, so it chases bright spots and fine detail. Plain gaps: all mistakes count the same, so it looks bolder and cleaner. The two give different score and match numbers, so check Stop at match and Lowest score again after you switch. Restart to apply."],
+  metric: ["Score",["How the gap to the original is measured.",
+    ["Squared gaps","Big mistakes count most, so it chases bright spots and fine detail."],
+    ["Plain gaps","All mistakes count the same, so it looks bolder and cleaner."],
+    "The two give different score and match numbers, so check Stop at match and Lowest score again after you switch. Restart to apply."]],
   seed: ["Seed","Starting number for the random choices. The same seed and settings give the same result, except with Build in real time. With Manual seed off, each Restart picks a new seed. Restart to apply."],
-  export_fmt: ["File type","What Render makes. PNG keeps every pixel exact. JPG is smaller. SVG keeps the shapes as shapes, so it stays sharp at any size. For a single picture, MP4, WebM and GIF make a video of the shapes being added one by one. For a video, the sequence types save one file per frame."],
+  export_fmt: ["File type",["What Render makes.",
+    ["PNG","Keeps every pixel exact."],
+    ["JPG","Smaller files."],
+    ["SVG","Keeps the shapes as shapes, so it stays sharp at any size."],
+    ["MP4, WebM, GIF","For a single picture, a video of the shapes being added one by one."],
+    ["Image sequences","For a video, one file per frame."]]],
   name_pattern: ["File name","Name of the saved file. Tags in curly brackets are replaced: {name} the source file, {shapes} the shape count, {mode} the shape kind, {date} and {time} when it was saved, {frame} the frame number (left out for a single picture). Nothing is overwritten; -2, -3 is added instead."],
   frame_digits: ["Frame digits","Digits in the frame number. 4 gives 0001, 0002. 0: no zeros."],
   frame_start: ["First frame","Number of the first frame in the file names. Some programs expect 0, others 1."],
@@ -1520,7 +1730,9 @@ const TIPS = {
     if (!el) continue;
     const host = el.tagName === "DETAILS" ? el.querySelector("summary") : (el.closest("label") || el);
     host.dataset.tip = id;
-    host._tip = `<b>${title}</b><p>${what}</p>` +
+    const body = (Array.isArray(what) ? what : [what]).map((p) =>
+      typeof p === "string" ? `<p>${p}</p>` : `<p><span class="tip-label">${p[0]}:</span> ${p[1]}</p>`).join("");
+    host._tip = `<b>${title}</b>${body}` +
       (higher ? `<p><span class="tip-label">Higher:</span> ${higher}</p><p><span class="tip-label">Lower:</span> ${lower}</p>` : "");
   }
   function hide() {
@@ -1578,6 +1790,7 @@ const overlay = $("overlay"), maskCv = $("mask-canvas");
 const MASK_LONG = 128;
 let maskData = null;   // small canvas; painted (opaque) = shapes allowed
 let maskOn = false, maskDrawing = false, maskLast = null, spotPicking = false;
+let maskFileOn = false, paintInvert = false, maskInvertSeen = null;
 
 function placeOverlay() {
   const pic = $("picture");
@@ -1621,7 +1834,7 @@ function drawOverlay() {
     dot.style.top = (parseFloat($("c_y").value) || 0) + "%";
   }
   overlay.classList.toggle("active", maskOn || spotPicking);
-  $("mask-clear").disabled = !maskData;
+  $("mask-clear").disabled = !maskData || maskFileOn;
 }
 
 function sendMask() {
@@ -1630,7 +1843,7 @@ function sendMask() {
     w = maskData.width; h = maskData.height;
     const d = maskData.getContext("2d").getImageData(0, 0, w, h).data;
     const parts = [];
-    const inv = $("mask-invert").checked;
+    const inv = maskFileOn ? paintInvert : $("mask-invert").checked;
     for (let i = 3; i < d.length; i += 4) { const on = d[i] >= 128; any = any || on; parts.push(on !== inv ? "1" : "0"); }
     bits = parts.join("");
   }
@@ -1712,7 +1925,44 @@ function setMaskOn(on) {
 }
 $("spot-pick").onclick = () => setSpotPicking(!spotPicking);
 $("mask-paint").onclick = () => setMaskOn(!maskOn);
-$("mask-invert").onchange = () => { sendMask(); drawOverlay(); };
+$("mask-invert").onchange = () => {
+  if (maskFileOn) return send({ t: "mask_file_invert", on: $("mask-invert").checked });
+  sendMask();
+  drawOverlay();
+};
+$("mask-load").onclick = () => openMaskBrowser();
+$("mask-remove").onclick = () => send({ t: "mask_file_remove" });
+
+// A loaded mask file is used in place of the painted area. The invert
+// checkbox then belongs to the mask file; the painted area's own choice is
+// kept for when the mask is removed.
+function showMaskFile() {
+  const f = st.mask_file, l = st.mask_loading;
+  if (!!f !== maskFileOn) {
+    if (f) { paintInvert = $("mask-invert").checked; setMaskOn(false); }
+    else $("mask-invert").checked = paintInvert;
+    maskFileOn = !!f;
+    maskInvertSeen = null;
+  }
+  // Only a change is shown, so an old status cannot undo a fresh click.
+  if (f && f.invert !== maskInvertSeen) { maskInvertSeen = f.invert; $("mask-invert").checked = f.invert; }
+  $("mask-paint").disabled = !!f;
+  $("mask-clear").disabled = !!f || !maskData;
+  $("mask-load").textContent = f ? "Change mask…" : "Load mask…";
+  $("mask-load").disabled = !!st.render || !!l || !!st.camera || (st.kind === "none" && !st.loading);
+  $("mask-remove").hidden = !f && !l;
+  $("mask-remove").disabled = !!st.render;
+  $("mask-remove").textContent = l ? "Cancel" : "Remove mask";
+  $("mask-file-info").hidden = !f && !l;
+  let text = "";
+  if (l) text = `Reading ${l.name}: ${Math.floor(l.progress * 100)}%`;
+  else if (f) {
+    const frames = st.video ? st.video.frames : 0;
+    text = `${f.name}: ${f.count} ${f.count === 1 ? "mask" : "masks"}.`;
+    if (frames > f.count) text += ` The video has ${frames} frames, so there is no mask after frame ${f.count}.`;
+  }
+  $("mask-file-info").textContent = text;
+}
 $("mask-clear").onclick = () => { maskData = null; sendMask(); drawOverlay(); };
 $("rules-box").addEventListener("toggle", drawOverlay);
 // Measuring the picture on every status message made the browser redo the
@@ -1727,7 +1977,7 @@ showRuleRows();
 // Right-click on a setting opens this menu. Shift + right-click still opens
 // the browser's own menu.
 
-const MENU_FIELDS = ALL.concat(["stop_match", "seed", "realtime", "loop_video", "c_shrink"]);
+const MENU_FIELDS = ALL.concat(["stop_match", "seed", "realtime", "bg_save", "loop_video", "c_shrink"]);
 // The second control of a setting: a slider or a color picker.
 const PARTNER = { alpha: "alpha-range", c_angle_deg: "c_angle_deg-range", work_size: "work-range", background: "background-pick" };
 const fieldMenu = $("field-menu");

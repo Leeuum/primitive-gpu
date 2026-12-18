@@ -88,13 +88,13 @@ pub fn fit(width: u32, height: u32, size: u32) -> (u32, u32) {
 }
 
 /// Starts decoding every frame at a fixed frame rate and the working size,
-/// as raw RGBA into `out`.
-pub fn start_decode(input: &Path, info: &VideoInfo, w: u32, h: u32, out: &Path) -> Result<Child, String> {
+/// as raw pixels into `out`. `pix_fmt` is "rgba", or "gray" for a mask.
+pub fn start_decode(input: &Path, info: &VideoInfo, w: u32, h: u32, pix_fmt: &str, out: &Path) -> Result<Child, String> {
     tool("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(input)
         .args(["-an", "-vf", &format!("fps={},scale={w}:{h}:flags=area", info.fps_text)])
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+        .args(["-f", "rawvideo", "-pix_fmt", pix_fmt])
         .arg(out)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

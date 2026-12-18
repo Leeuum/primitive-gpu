@@ -243,10 +243,13 @@ async fn serve(port: u16, open: bool, lan: bool) {
         .route("/sequence", post(sequence))
         .route("/zip/{name}", get(zip_download))
         .route("/browse", get(browse))
+        .route("/thumb", get(thumb))
         .route("/open", post(open_file))
+        .route("/mask-open", post(open_mask))
         .route("/save", get(save_work))
         .route("/save-open", post(save_open).layer(DefaultBodyLimit::disable()))
         .route("/mkdir", post(make_folder))
+        .route("/camera", post(camera_frame).layer(DefaultBodyLimit::max(16 << 20)))
         .layer(axum::middleware::from_fn(same_site))
         .with_state(app.clone());
 
@@ -333,6 +336,8 @@ struct UploadQuery {
     /// Image sequence: the upload's id and this picture's place in the order.
     seq: Option<String>,
     index: Option<u32>,
+    /// "1": the file is a mask for the loaded picture or video.
+    mask: Option<String>,
 }
 
 /// An id made by the page: letters and digits only.
@@ -366,7 +371,9 @@ async fn upload(State(app): State<App>, Query(q): Query<UploadQuery>, body: Body
     };
     match body_to_file(body, &path).await {
         Ok(()) => {
-            if seq.is_none() {
+            if seq.is_none() && q.mask.is_some() {
+                app.send(Cmd::LoadMask { files: vec![path.clone()], name, owned: Some(path) });
+            } else if seq.is_none() {
                 app.send(Cmd::Load { path, name, origin: None });
             }
             StatusCode::OK.into_response()
@@ -393,6 +400,8 @@ async fn body_to_file(body: Body, path: &std::path::Path) -> Result<(), String> 
 struct SequenceQuery {
     id: String,
     name: String,
+    /// "1": the pictures are masks for the loaded picture or video.
+    mask: Option<String>,
 }
 
 /// All pictures of a sequence are uploaded: load them as frames.
@@ -401,6 +410,12 @@ async fn sequence(State(app): State<App>, Query(q): Query<SequenceQuery>) -> Res
     let dir = app.tmp.join(format!("seq-{id}"));
     if !dir.is_dir() {
         return (StatusCode::BAD_REQUEST, "no pictures were uploaded").into_response();
+    }
+    if q.mask.is_some() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        files.sort();
+        app.send(Cmd::LoadMask { files, name: q.name, owned: Some(dir) });
+        return StatusCode::OK.into_response();
     }
     app.send(Cmd::LoadSequence { dir, name: q.name });
     StatusCode::OK.into_response()
@@ -455,7 +470,7 @@ async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> Response {
 }
 
 /// True for a name a website on the internet cannot own: "localhost", an IP
-/// address, a name on the home network ("liams-pc" or "liams-pc.local").
+/// address, a name on the home network ("my-pc" or "my-pc.local").
 /// `host` may end in ":port", and an IPv6 address comes in brackets.
 fn local_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
@@ -555,13 +570,15 @@ fn parse_command(text: &str) -> Option<Cmd> {
             }
             Cmd::Mask { w, h, gray: bits.bytes().map(|b| if b == b'1' { 255 } else { 0 }).collect() }
         }
+        "mask_file_invert" => Cmd::MaskFileInvert(v["on"].as_bool()?),
+        "mask_file_remove" => Cmd::RemoveMaskFile,
         "seek" => Cmd::Seek(v["frame"].as_u64()? as usize),
         "shape_view" => Cmd::ShapeView(v["at"].as_u64()? as usize),
         "key_set" => Cmd::KeySet { field: v["field"].as_str()?.to_string(), at: v["at"].as_u64()? as usize },
         "key_del" => Cmd::KeyDelete { field: v["field"].as_str()?.to_string(), at: v["at"].as_u64()? as usize },
         "key_smooth" => Cmd::KeySmooth { field: v["field"].as_str()?.to_string(), on: v["on"].as_bool()? },
         "key_move" => Cmd::KeyMove { from: v["from"].as_u64()? as usize, to: v["to"].as_u64()? as usize },
-        "recipe" if v["r"].is_object() => Cmd::Recipe(v["r"].clone()),
+        "recipe" if v["r"].is_object() => Cmd::Recipe(v["r"].clone(), v["play_to"].as_u64().map(|n| n as usize)),
         "render" => Cmd::Render(match v["dir"].as_str() {
             Some(d) => Some(out_folder(d)?),
             None => None,
@@ -793,7 +810,10 @@ async fn browse(Query(q): Query<BrowseQuery>) -> Response {
             if meta.is_dir() {
                 folders.push(serde_json::json!({ "name": name, "path": real }));
             } else if meta.is_file() && browse_ext_ok(&real) {
-                files.push(serde_json::json!({ "name": name, "path": real, "size": meta.len() }));
+                // The change time goes into the small picture's address, so
+                // the browser keeps it until the file changes.
+                let changed = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                files.push(serde_json::json!({ "name": name, "path": real, "size": meta.len(), "changed": changed }));
             }
         }
         let key = |v: &serde_json::Value| v["name"].as_str().unwrap_or("").to_lowercase();
@@ -811,6 +831,42 @@ async fn browse(Query(q): Query<BrowseQuery>) -> Response {
     match r {
         Ok(Some(v)) => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], v.to_string()).into_response(),
         _ => (StatusCode::NOT_FOUND, "That folder cannot be shown.").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThumbQuery {
+    path: String,
+}
+
+/// The longest side of a small picture in the file browser, in pixels
+/// (twice the shown size, so it stays sharp on phone screens).
+const THUMB_SIZE: u32 = 96;
+
+/// A small JPEG of a picture, or of a video's first frame, for the file
+/// browser. Same checks as opening: only files the file browser shows.
+async fn thumb(Query(q): Query<ThumbQuery>) -> Response {
+    let r = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+        let real = home_file(&q.path)?;
+        if is_save(&real) {
+            return None;
+        }
+        let img = primitive_gpu::load::open_image(&real.to_string_lossy()).ok()?;
+        let mut px = img.thumbnail(THUMB_SIZE, THUMB_SIZE).to_rgba8();
+        // JPEG has no see-through parts: lay them on dark grey.
+        for p in px.pixels_mut() {
+            let a = p[3] as u32;
+            for c in 0..3 {
+                p[c] = ((p[c] as u32 * a + 0x22 * (255 - a)) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+        Some(worker::jpeg(&px, 80))
+    })
+    .await;
+    match r {
+        Ok(Some(jpg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], jpg).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -848,6 +904,66 @@ async fn open_file(State(app): State<App>, Query(q): Query<OpenQuery>) -> Respon
         }
         Ok(Ok(Err(save_file))) => open_save(app, save_file, q.source, q.settings.as_deref() == Some("1"), false).await,
         Ok(Err(e)) => e.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Pictures that can be part of a mask sequence.
+const MASK_PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "tga", "heic", "heif", "avif", "qoi", "ppm", "pnm", "exr", "dpx"];
+
+/// `name` with every number filled up with zeros, so that sorting puts
+/// 2 before 10.
+fn number_order(name: &str) -> String {
+    let (mut out, mut digits) = (String::new(), String::new());
+    for c in name.to_lowercase().chars().chain(['\0']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            out.push_str(&format!("{digits:0>20}"));
+            digits.clear();
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct MaskOpenQuery {
+    path: String,
+}
+
+/// Uses a mask picked in the file browser: a video, one picture, or all the
+/// pictures of a folder in number order. The worker only reads these files.
+async fn open_mask(State(app): State<App>, Query(q): Query<MaskOpenQuery>) -> Response {
+    let r = tokio::task::spawn_blocking(move || -> Result<(Vec<PathBuf>, String), &'static str> {
+        let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(file) = home_file(&q.path).filter(|f| !is_save(f)) {
+            let n = name(&file);
+            return Ok((vec![file], n));
+        }
+        let dir = out_folder(&q.path).ok_or("That mask cannot be opened.")?;
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|_| "That folder cannot be read.")?
+            .flatten()
+            .filter(|e| !name(&e.path()).starts_with('.'))
+            .filter_map(|e| home_file(&e.path().to_string_lossy()).map(|_| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| MASK_PICTURES.contains(&e.to_string_lossy().to_lowercase().as_str())))
+            .collect();
+        if files.is_empty() {
+            return Err("There are no pictures in this folder. Open the folder that holds the mask pictures, or click a mask video.");
+        }
+        files.sort_by_cached_key(|p| number_order(&name(p)));
+        Ok((files, name(&dir)))
+    })
+    .await;
+    match r {
+        Ok(Ok((files, name))) => {
+            app.send(Cmd::LoadMask { files, name, owned: None });
+            StatusCode::OK.into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -944,6 +1060,24 @@ struct SaveOpenQuery {
     settings: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CameraQuery {
+    /// "1": this frame may start a camera picture. The page sends it until
+    /// the status says the camera picture is running.
+    start: Option<String>,
+}
+
+/// One camera frame from the page, as a JPEG. The page waits for the answer
+/// before it sends the next one.
+async fn camera_frame(State(app): State<App>, Query(q): Query<CameraQuery>, body: Bytes) -> StatusCode {
+    if body.is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    let start = q.start.as_deref() == Some("1");
+    app.send(Cmd::CamFrame { bytes: body.to_vec(), start });
+    StatusCode::NO_CONTENT
+}
+
 /// A save file uploaded from the page.
 async fn save_open(State(app): State<App>, Query(q): Query<SaveOpenQuery>, body: Body) -> Response {
     let n = app.uploads.fetch_add(1, Ordering::Relaxed);
@@ -969,7 +1103,7 @@ async fn open_save(app: App, file: PathBuf, source: Option<String>, settings_onl
         let s = save::read(&f).map_err(bad)?;
         if settings_only || !matches!(s.kind.as_str(), "image" | "video") {
             let kind = s.kind.clone();
-            return Ok((serde_json::json!({ "ok": true, "settings_only": kind }), Some(Cmd::Recipe(s.recipe))));
+            return Ok((serde_json::json!({ "ok": true, "settings_only": kind }), Some(Cmd::Recipe(s.recipe, None))));
         }
         // A picked file, else the saved place. Both must pass the same
         // checks as the file browser: a save file could name any path.

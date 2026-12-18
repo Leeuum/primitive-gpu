@@ -3,6 +3,7 @@
 //! which shapes the search tries; scoring and drawing are untouched. With
 //! no rule set, the search runs exactly as before.
 
+use crate::gpu::GpuRules;
 use crate::rng::Rng;
 use crate::shapes::{quadratic_valid, rotated_rect_corners, triangle_valid, Shape};
 use std::sync::Arc;
@@ -63,6 +64,17 @@ impl Mask {
         let yi = (y.round() as i32).clamp(0, self.h - 1);
         self.ok[(yi * self.w + xi) as usize]
     }
+
+    /// `has` for points at most 2 pixels apart (64 steps at most) from `a`
+    /// to `b`.
+    fn has_line(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let n = ((dx.abs().max(dy.abs()) / 2.0).ceil() as i32).clamp(1, 64);
+        (0..=n).all(|i| {
+            let t = i as f64 / n as f64;
+            self.has(a.0 + dx * t, a.1 + dy * t)
+        })
+    }
 }
 
 /// The detail area, at the working size: how much each spot wants small
@@ -82,6 +94,12 @@ impl Detail {
         if w < 1 || h < 1 || gray.len() != (w * h) as usize || gray.iter().all(|&g| g < 128) {
             return None;
         }
+        Some(Detail::from_gray(w, h, gray))
+    }
+
+    /// Like `new`, but nothing marked means big shapes everywhere. `gray`
+    /// must hold `w * h` values.
+    pub fn from_gray(w: i32, h: i32, gray: &[u8]) -> Detail {
         let (wu, hu) = (w as usize, h as usize);
         let mut level: Vec<f32> = gray.iter().map(|&g| g as f32 / 255.0).collect();
         let radius = ((0.03 * w.max(h) as f64).round() as usize).max(1);
@@ -111,7 +129,7 @@ impl Detail {
                 }
             }
         }
-        Some(Detail { w, h, level })
+        Detail { w, h, level }
     }
 
     fn at(&self, x: f64, y: f64) -> f64 {
@@ -302,6 +320,75 @@ impl Rules {
             }
         }
         (a, b)
+    }
+}
+
+impl Rules {
+    /// Words of `gpu_data`.
+    pub fn gpu_data_len(&self) -> usize {
+        let m = self.mask.as_ref().map_or(0, |m| m.ok.len() + m.allowed.len());
+        m + self.detail.as_ref().map_or(0, |(d, _, _)| d.level.len())
+    }
+
+    /// The mask (1 = allowed, per pixel), the allowed pixel numbers, then
+    /// the detail level as f32 bits, as search.wgsl `rule_data` reads them.
+    pub fn gpu_data(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(self.gpu_data_len());
+        if let Some(m) = &self.mask {
+            v.extend(m.ok.iter().map(|&o| o as u32));
+            v.extend_from_slice(&m.allowed);
+        }
+        if let Some((d, _, _)) = &self.detail {
+            v.extend(d.level.iter().map(|l| l.to_bits()));
+        }
+        v
+    }
+
+    /// Whether `gpu_data` is the same for both (same mask and detail area).
+    pub fn same_data(&self, o: &Rules) -> bool {
+        let same = |a: Option<&Arc<Mask>>, b: Option<&Arc<Mask>>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_d = match (&self.detail, &o.detail) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        };
+        same(self.mask.as_ref(), o.mask.as_ref()) && same_d
+    }
+
+    /// The rules for search.wgsl `RuleParams`.
+    pub fn gpu_params(&self) -> GpuRules {
+        let (mask_len, allowed) = self.mask.as_ref().map_or((0, 0), |m| (m.ok.len(), m.allowed.len()));
+        let (detail, small, big) = self.detail.as_ref().map_or((0, 0.0, 0.0), |(_, s, b)| (1, *s as f32, *b as f32));
+        GpuRules {
+            on: 1,
+            angle: match self.angle {
+                AngleRule::Free => 0,
+                AngleRule::Fixed => 1,
+                AngleRule::Toward => 2,
+                AngleRule::Around => 3,
+            },
+            grid: self.grid,
+            mask: self.mask.is_some() as u32,
+            angle_img: self.angle_img as f32,
+            angle_step: self.angle_step as f32,
+            px: self.px as f32,
+            py: self.py as f32,
+            min_px: self.min_px as f32,
+            max_px: self.max_px as f32,
+            min_ratio: self.min_ratio as f32,
+            max_ratio: self.max_ratio as f32,
+            detail,
+            small,
+            big,
+            allowed: allowed as u32,
+            allowed_off: mask_len as u32,
+            detail_off: (mask_len + allowed) as u32,
+            _pad: [0; 2],
+        }
     }
 }
 
@@ -643,35 +730,43 @@ impl Shape {
         }
     }
 
-    /// Whether the middle and the outer points of the shape are all in the
-    /// allowed area.
-    fn inside(&self, m: &Mask) -> bool {
+    /// Whether the middle and the whole edge of the shape are in the allowed
+    /// area. The edge is checked every 2 pixels, so a shape cannot bridge the
+    /// gap between two allowed spots. search.wgsl `inside` does the same.
+    pub fn inside(&self, m: &Mask) -> bool {
         let (cx, cy) = self.centre();
         if !m.has(cx, cy) {
             return false;
         }
+        // Closed outline through `p`.
+        let outline = |p: &[(f64, f64)]| (0..p.len()).all(|i| m.has_line(p[i], p[(i + 1) % p.len()]));
+        let ellipse = |x: f64, y: f64, rx: f64, ry: f64, (s, c): (f64, f64)| {
+            let n = 4 * ((rx.max(ry) * 0.8).ceil() as i32).clamp(1, 16);
+            (0..n).all(|i| {
+                let (v, u) = (i as f64 * std::f64::consts::TAU / n as f64).sin_cos();
+                m.has(x + rx * u * c - ry * v * s, y + rx * u * s + ry * v * c)
+            })
+        };
         match *self {
             Shape::Rectangle { x1, y1, x2, y2 } => {
-                [(x1, y1), (x2, y1), (x2, y2), (x1, y2)].iter().all(|&(x, y)| m.has(x as f64, y as f64))
+                let (x1, y1, x2, y2) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64);
+                outline(&[(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
             }
-            Shape::Ellipse { x, y, rx, ry, .. } => {
-                [(x - rx, y), (x + rx, y), (x, y - ry), (x, y + ry)].iter().all(|&(x, y)| m.has(x as f64, y as f64))
-            }
+            Shape::Ellipse { x, y, rx, ry, .. } => ellipse(x as f64, y as f64, rx as f64, ry as f64, (0.0, 1.0)),
             Shape::RotatedRectangle { x, y, sx, sy, angle } => {
-                rotated_rect_corners(x, y, sx, sy, angle).iter().all(|&(x, y)| m.has(x as f64, y as f64))
+                outline(&rotated_rect_corners(x, y, sx, sy, angle).map(|(x, y)| (x as f64, y as f64)))
             }
-            Shape::RotatedEllipse { x, y, rx, ry, angle } => {
-                let (s, c) = angle.to_radians().sin_cos();
-                [(rx * c, rx * s), (-rx * c, -rx * s), (-ry * s, ry * c), (ry * s, -ry * c)]
-                    .iter()
-                    .all(|&(dx, dy)| m.has(x + dx, y + dy))
-            }
+            Shape::RotatedEllipse { x, y, rx, ry, angle } => ellipse(x, y, rx, ry, angle.to_radians().sin_cos()),
             Shape::Quadratic { x1, y1, x2, y2, x3, y3, .. } => {
-                m.has(x1, y1) && m.has(x3, y3) && m.has(0.25 * x1 + 0.5 * x2 + 0.25 * x3, 0.25 * y1 + 0.5 * y2 + 0.25 * y3)
+                let at = |t: f64| {
+                    let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
+                    (a * x1 + b * x2 + c * x3, a * y1 + b * y2 + c * y3)
+                };
+                (0..8).all(|i| m.has_line(at(i as f64 / 8.0), at((i + 1) as f64 / 8.0)))
             }
             _ => {
                 let (p, n) = self.points().unwrap();
-                p[..n].iter().all(|&(x, y)| m.has(x, y))
+                outline(&p[..n])
             }
         }
     }

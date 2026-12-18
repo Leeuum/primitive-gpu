@@ -10,7 +10,7 @@
 //! Layout of `save.json` (version 1):
 //! ```json
 //! { "app": "primitive-gui", "save": 1,
-//!   "source": { "kind": "image", "name": "cat.png", "path": "/home/.../cat.png", "included": "source.png" },
+//!   "source": { "kind": "image", "name": "cat.png", "path": "<folder>/cat.png", "included": "source.png" },
 //!   "recipe": { ... },
 //!   "shapes": { "w": 256, "h": 192, "bg": [..], "shapes": [..], "colors": [..], "scores": [..], "head": null } }
 //! ```

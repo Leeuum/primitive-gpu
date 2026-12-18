@@ -1,6 +1,7 @@
 //! GPU scorer: uploads candidate scanlines, runs score.wgsl, reads back
 //! each candidate's color and exact squared-error change.
 
+use crate::constraints::Rules;
 use crate::core::Metric;
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -66,7 +67,151 @@ struct Params {
     nx: u32,
 }
 
+/// One hill-climbing chain of the GPU search (search.wgsl `Chain`).
+/// `s` is the shape as search.wgsl stores it (see the top of that file).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct GpuChain {
+    pub s: [i32; 12],
+    pub e_hi: i32,
+    pub e_lo: u32,
+    pub age: u32,
+    pub rounds: u32,
+}
+
+impl GpuChain {
+    /// Change in the error total if this chain's shape were drawn.
+    pub fn energy(&self) -> i64 {
+        self.e_hi as i64 * 65536 + self.e_lo as i64
+    }
+}
+
+/// What one GPU search step looks for (search.wgsl `SearchParams`).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchJob {
+    pub seed: u64,
+    pub mode: u32,
+    /// 0 = start at 128 and change it while climbing.
+    pub alpha: u32,
+    pub chains: u32,
+    pub random: u32,
+    pub k: u32,
+    pub max_age: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SearchParams {
+    seed_lo: u32,
+    seed_hi: u32,
+    mode: u32,
+    alpha: u32,
+    chains: u32,
+    random: u32,
+    k: u32,
+    max_age: u32,
+    width: i32,
+    height: i32,
+    row: u32,
+    _pad: u32,
+}
+
+/// The creative rules for the GPU search (search.wgsl `RuleParams`), made
+/// by `Rules::gpu_params`. All zero = no rules.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct GpuRules {
+    pub on: u32,
+    /// 0 free, 1 fixed, 2 toward, 3 around.
+    pub angle: u32,
+    pub grid: i32,
+    pub mask: u32,
+    pub angle_img: f32,
+    pub angle_step: f32,
+    pub px: f32,
+    pub py: f32,
+    pub min_px: f32,
+    pub max_px: f32,
+    pub min_ratio: f32,
+    pub max_ratio: f32,
+    pub detail: u32,
+    pub small: f32,
+    pub big: f32,
+    pub allowed: u32,
+    pub allowed_off: u32,
+    pub detail_off: u32,
+    pub _pad: [u32; 2],
+}
+
+const SEARCH_STATE_BYTES: u64 = 48;
+
+/// The programs of search.wgsl and the layout of their shared bind group.
+struct SearchPipes {
+    layout: wgpu::BindGroupLayout,
+    gen_random: wgpu::ComputePipeline,
+    pick_random: wgpu::ComputePipeline,
+    mutate: wgpu::ComputePipeline,
+    select: wgpu::ComputePipeline,
+}
+
+/// Buffers of the GPU search, made when first needed and grown on demand.
+struct SearchBufs {
+    sparams: wgpu::Buffer,
+    /// `Params` for scoring the random candidates and the climb candidates.
+    params_random: wgpu::Buffer,
+    params_climb: wgpu::Buffer,
+    chains: wgpu::Buffer,
+    // Only used through the bind groups; kept here to show what they hold.
+    #[allow(dead_code)]
+    states: wgpu::Buffer,
+    #[allow(dead_code)]
+    cands: wgpu::Buffer,
+    #[allow(dead_code)]
+    results: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// `GpuRules`, and the mask and detail area (`Rules::gpu_data`).
+    rules: wgpu::Buffer,
+    rule_data: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    score_random: wgpu::BindGroup,
+    score_climb: wgpu::BindGroup,
+    /// Room for this many chains, candidates and rule data words.
+    chain_cap: u64,
+    cand_cap: u64,
+    rule_cap: u64,
+}
+
 const MAX_GROUPS_X: u32 = 65535;
+
+/// Workgroups for `n` workgroups' worth of work, as (x, y) under the x limit.
+fn groups_2d(n: u32) -> (u32, u32) {
+    if n <= MAX_GROUPS_X {
+        (n.max(1), 1)
+    } else {
+        (MAX_GROUPS_X, n.div_ceil(MAX_GROUPS_X))
+    }
+}
+
+/// Wait for the GPU and read the first `bytes` of a mappable buffer.
+fn map_read(device: &wgpu::Device, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
+    let slice = buf.slice(0..bytes);
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        r.expect("GPU readback failed");
+        flag.store(true, Ordering::Release);
+    });
+    // Keep asking instead of sleeping until the GPU is done. A climb
+    // round is a tiny GPU job, and a sleeping thread wakes up late and
+    // on a slowed-down CPU core; asking in a loop is clearly faster.
+    while !done.load(Ordering::Acquire) {
+        device.poll(wgpu::PollType::Poll).expect("GPU poll failed");
+        std::hint::spin_loop();
+    }
+    let out = slice.get_mapped_range().expect("GPU readback map failed").to_vec();
+    buf.unmap();
+    out
+}
 
 /// A raw pointer that may be shared across rayon threads.
 #[derive(Clone, Copy)]
@@ -111,6 +256,10 @@ pub struct Gpu {
     target: wgpu::Buffer,
     current: wgpu::Buffer,
     slots: Vec<Slot>,
+    search_pipes: SearchPipes,
+    search_bufs: Option<SearchBufs>,
+    /// The rules whose mask and detail area are in `rule_data` now.
+    rule_src: Option<Rules>,
     width: u32,
     height: u32,
     pub adapter_name: String,
@@ -125,28 +274,66 @@ fn storage(device: &wgpu::Device, label: &str, size: u64, extra: wgpu::BufferUsa
     })
 }
 
+/// One wgpu instance for the whole run. When the last instance closes, the
+/// Vulkan loader unloads the NVIDIA driver, and loading it again in the same
+/// process can fail ("libnvidia-tls.so: cannot allocate memory in static TLS
+/// block"). Then only the software GPU was left: the GUI went slow after a
+/// few restarts. Keeping this one instance alive keeps the driver loaded.
+fn instance() -> &'static wgpu::Instance {
+    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    })
+}
+
+/// Opens the graphics card. A software GPU (llvmpipe, `DeviceType::Cpu`) is
+/// never used: it is so slow that the program only seems to hang, and
+/// wgpu would pick it without a word when the real card does not answer.
+/// Right after a GPU fault the driver can refuse a new device for a short
+/// time ("Parent device is lost"), so a failed open is tried again.
+fn open_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+        let instance = instance();
+        let rank = |t: wgpu::DeviceType| match t {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            _ => 3,
+        };
+        let mut adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
+            .into_iter()
+            .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            .collect();
+        adapters.sort_by_key(|a| rank(a.get_info().device_type));
+        let Some(adapter) = adapters.into_iter().next() else {
+            last = "no graphics card found (only a software GPU, which is far too slow). Close the program and start it again.".to_string();
+            continue;
+        };
+        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("primitive"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) {
+            Ok((device, queue)) => return Ok((adapter, device, queue)),
+            Err(e) => last = format!("could not open GPU device: {e}"),
+        }
+    }
+    Err(last)
+}
+
 impl Gpu {
     pub fn new(target: &[u8], current: &[u8], width: u32, height: u32, metric: Metric) -> Result<Gpu, String> {
         // common.wgsl reads PLAIN to pick how a gap is counted.
         let head = format!("const PLAIN: bool = {};\n{}", metric == Metric::Plain, include_str!("common.wgsl"));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("no GPU adapter found: {e}"))?;
+        let (adapter, device, queue) = open_device()?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("primitive"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("could not open GPU device: {e}"))?;
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("score"),
@@ -191,6 +378,8 @@ impl Gpu {
             cache: None,
         });
         let raster_layout = raster_pipeline.get_bind_group_layout(0);
+
+        let search_pipes = Self::make_search_pipes(&device);
 
         let target_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("target"),
@@ -282,6 +471,9 @@ impl Gpu {
             target: target_buf,
             current: current_buf,
             slots,
+            search_pipes,
+            search_bufs: None,
+            rule_src: None,
             width,
             height,
             adapter_name,
@@ -499,25 +691,204 @@ impl Gpu {
         };
         let bytes = (sl.count * std::mem::size_of::<GpuResult>()) as u64;
         sl.count = 0;
-        let slice = sl.readback.slice(0..bytes);
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            r.expect("GPU readback failed");
-            flag.store(true, Ordering::Release);
+        let data = map_read(&self.device, &sl.readback, bytes);
+        bytemuck::cast_slice::<u8, GpuResult>(&data).to_vec()
+    }
+
+
+    fn make_search_pipes(device: &wgpu::Device) -> SearchPipes {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("search"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{}", crate::shapes::sin_table_wgsl(), include_str!("search.wgsl")).into(),
+            ),
         });
-        // Keep asking instead of sleeping until the GPU is done. A climb
-        // round is a tiny GPU job, and a sleeping thread wakes up late and
-        // on a slowed-down CPU core; asking in a loop is clearly faster.
-        while !done.load(Ordering::Acquire) {
-            self.device.poll(wgpu::PollType::Poll).expect("GPU poll failed");
-            std::hint::spin_loop();
-        }
-        let out = {
-            let data = slice.get_mapped_range().expect("GPU readback map failed");
-            bytemuck::cast_slice::<u8, GpuResult>(&data).to_vec()
+        let buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
         };
-        sl.readback.unmap();
-        out
+        let rw = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("search"),
+            entries: &[
+                buf(0, wgpu::BufferBindingType::Uniform),
+                buf(1, rw),
+                buf(2, rw),
+                buf(3, rw),
+                buf(4, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf(5, wgpu::BufferBindingType::Uniform),
+                buf(6, wgpu::BufferBindingType::Storage { read_only: true }),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("search"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipe = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        SearchPipes {
+            gen_random: pipe("gen_random"),
+            pick_random: pipe("pick_random"),
+            mutate: pipe("mutate"),
+            select: pipe("select_best"),
+            layout,
+        }
+    }
+
+    /// Make or grow the search buffers to hold `chains` chains, `cands`
+    /// candidates per batch and `rule_words` words of rule data.
+    fn ensure_search(&mut self, chains: u64, cands: u64, rule_words: u64) {
+        if let Some(b) = &self.search_bufs {
+            if b.chain_cap >= chains && b.cand_cap >= cands && b.rule_cap >= rule_words {
+                return;
+            }
+        }
+        let (old_chains, old_cands, old_rules) = self.search_bufs.as_ref().map_or((0, 0, 0), |b| (b.chain_cap, b.cand_cap, b.rule_cap));
+        let chain_cap = chains.max(old_chains).next_power_of_two();
+        let cand_cap = cands.max(old_cands).next_power_of_two();
+        let rule_cap = rule_words.max(old_rules).max(4).next_power_of_two();
+        // The new rule data buffer is empty.
+        self.rule_src = None;
+        let device = &self.device;
+        let uniform = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let chain_bytes = chain_cap * std::mem::size_of::<GpuChain>() as u64;
+        let sparams = uniform("search params", std::mem::size_of::<SearchParams>() as u64);
+        let params_random = uniform("params random", std::mem::size_of::<Params>() as u64);
+        let params_climb = uniform("params climb", std::mem::size_of::<Params>() as u64);
+        let chains_buf = storage(device, "chains", chain_bytes, wgpu::BufferUsages::COPY_SRC);
+        let states = storage(device, "states", cand_cap * SEARCH_STATE_BYTES, wgpu::BufferUsages::empty());
+        let cands_buf = storage(device, "search cands", cand_cap * std::mem::size_of::<GpuCand>() as u64, wgpu::BufferUsages::empty());
+        let results = storage(device, "search results", cand_cap * std::mem::size_of::<GpuResult>() as u64, wgpu::BufferUsages::empty());
+        let rules = uniform("rules", std::mem::size_of::<GpuRules>() as u64);
+        let rule_data = storage(device, "rule data", rule_cap * 4, wgpu::BufferUsages::empty());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chains readback"),
+            size: chain_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = {
+            let bufs = [&sparams, &chains_buf, &states, &cands_buf, &results, &rules, &rule_data];
+            let entries: Vec<wgpu::BindGroupEntry> = bufs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("search"), layout: &self.search_pipes.layout, entries: &entries })
+        };
+        let score = |params: &wgpu::Buffer| {
+            Self::make_raster_bind_group(device, &self.raster_layout, params, &self.target, &self.current, &cands_buf, &results, &self.prefix)
+        };
+        let score_random = score(&params_random);
+        let score_climb = score(&params_climb);
+        self.search_bufs = Some(SearchBufs {
+            sparams,
+            params_random,
+            params_climb,
+            chains: chains_buf,
+            states,
+            cands: cands_buf,
+            results,
+            readback,
+            rules,
+            rule_data,
+            bind_group,
+            score_random,
+            score_climb,
+            chain_cap,
+            cand_cap,
+            rule_cap,
+        });
+    }
+
+    /// Run part of one GPU search step (search.wgsl) and return the chains.
+    /// `start` makes and scores the random candidates and starts the chains
+    /// from them; then `rounds` hill-climb rounds follow. Call again with
+    /// `start = false` while any chain is still live (`age < max_age`).
+    /// The candidates follow `rules` (read when `start` is set). Waits for
+    /// the GPU.
+    pub fn search(&mut self, job: &SearchJob, start: bool, rounds: usize, rules: Option<&Rules>) -> Vec<GpuChain> {
+        let n_random = job.chains as u64 * job.random as u64;
+        let n_climb = job.chains as u64 * job.k as u64;
+        let words = rules.map_or(0, |r| r.gpu_data_len()) as u64;
+        self.ensure_search(job.chains as u64, n_random.max(n_climb), words);
+        let b = self.search_bufs.as_ref().unwrap();
+        if start {
+            let gr = rules.map_or(GpuRules::zeroed(), |r| r.gpu_params());
+            self.queue.write_buffer(&b.rules, 0, bytemuck::bytes_of(&gr));
+            if let Some(r) = rules {
+                if words > 0 && !self.rule_src.as_ref().is_some_and(|o| o.same_data(r)) {
+                    self.queue.write_buffer(&b.rule_data, 0, bytemuck::cast_slice(&r.gpu_data()));
+                    self.rule_src = Some(r.clone());
+                }
+            }
+        }
+        let p = &self.search_pipes;
+        let row = MAX_GROUPS_X * 64;
+        let sp = SearchParams {
+            seed_lo: job.seed as u32,
+            seed_hi: (job.seed >> 32) as u32,
+            mode: job.mode,
+            alpha: job.alpha,
+            chains: job.chains,
+            random: job.random,
+            k: job.k,
+            max_age: job.max_age,
+            width: self.width as i32,
+            height: self.height as i32,
+            row,
+            _pad: 0,
+        };
+        self.queue.write_buffer(&b.sparams, 0, bytemuck::bytes_of(&sp));
+        let (rx, ry) = groups_2d(n_random as u32);
+        let (cx, cy) = groups_2d(n_climb as u32);
+        let pr = Params { width: self.width, height: self.height, count: n_random as u32, nx: rx };
+        let pc = Params { width: self.width, height: self.height, count: n_climb as u32, nx: cx };
+        self.queue.write_buffer(&b.params_random, 0, bytemuck::bytes_of(&pr));
+        self.queue.write_buffer(&b.params_climb, 0, bytemuck::bytes_of(&pc));
+        let threads = |n: u64| groups_2d((n as u32).div_ceil(64));
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("search") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("search"), timestamp_writes: None });
+            let mut run = |pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, (x, y): (u32, u32)| {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            };
+            if start {
+                run(&p.gen_random, &b.bind_group, threads(n_random));
+                run(&self.raster_pipeline, &b.score_random, (rx, ry));
+                run(&p.pick_random, &b.bind_group, threads(job.chains as u64));
+            }
+            for _ in 0..rounds {
+                run(&p.mutate, &b.bind_group, threads(n_climb));
+                run(&self.raster_pipeline, &b.score_climb, (cx, cy));
+                run(&p.select, &b.bind_group, threads(job.chains as u64));
+            }
+        }
+        let bytes = job.chains as u64 * std::mem::size_of::<GpuChain>() as u64;
+        enc.copy_buffer_to_buffer(&b.chains, 0, &b.readback, 0, bytes);
+        self.queue.submit(Some(enc.finish()));
+        let data = map_read(&self.device, &b.readback, bytes);
+        bytemuck::cast_slice::<u8, GpuChain>(&data).to_vec()
     }
 }

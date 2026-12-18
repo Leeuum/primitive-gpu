@@ -2,15 +2,15 @@
 
 Rebuild any picture from simple shapes (triangles, rectangles, circles, curves and more), one shape at a time.
 
-A Rust port of Michael Fogleman's [primitive](https://github.com/fogleman/primitive) that scores candidate shapes on the graphics card with [wgpu](https://wgpu.rs): about 5 million tries per second on an RTX 2060, and one shape takes roughly 25,000 tries (`-vv` prints the rate on your machine). It has two programs: the command-line `primitive-gpu`, with the original's flags plus a few new ones, and `primitive-gui`, a browser interface for pictures, videos and image sequences.
+A Rust port of Michael Fogleman's [primitive](https://github.com/fogleman/primitive) that scores candidate shapes on the graphics card with [wgpu](https://wgpu.rs): about 10 to 20 million tries per second on an RTX 2060 at the default working size, and one shape takes roughly 20,000 to 25,000 tries (`-v` prints the rate on your machine). It has two programs: the command-line `primitive-gpu`, with the original's flags plus a few new ones, and `primitive-gui`, a browser interface for pictures, videos and image sequences.
 
 ![The browser GUI building a video frame by frame with rotated rectangles](docs/images/gui.jpg)
 
 ## What's new compared to the original
 
-**About 7 to 9 times faster than the original.** The same photo, 1000 rotated rectangles at alpha 210, with the clocks in real time. The top row is the original Go program on a Ryzen 7 2700 (16 threads), and the bottom row is primitive-gpu on an RTX 2060. The search picture is 256 pixels on the left and 1024 on the right ([full-quality MP4](https://github.com/Leeuum/primitive-gallery/blob/main/images/speed-taxi.mp4)):
+**About 10 to 14 times faster than the original, with slightly better results.** The same photo, 1000 rotated rectangles at alpha 210, with the clocks in real time. The top row is the original Go program on a Ryzen 7 2700 (all 16 threads busy), and the bottom row is primitive-gpu on an RTX 2060 (one thread busy, so the rest of the computer stays free). The search picture is 256 pixels on the left and 1024 on the right ([full-quality MP4](https://github.com/Leeuum/primitive-gallery/blob/main/images/speed-taxi.mp4)):
 
-<a href="https://github.com/Leeuum/primitive-gallery/blob/main/images/speed-taxi.mp4"><img src="https://raw.githubusercontent.com/Leeuum/primitive-gallery/main/images/speed-taxi.gif" width="100%" alt="Four copies of a red taxi building up from rectangles: the original program takes 16.80 s and 44.92 s, primitive-gpu takes 2.27 s and 4.78 s"></a>
+<a href="https://github.com/Leeuum/primitive-gallery/blob/main/images/speed-taxi.mp4"><img src="https://raw.githubusercontent.com/Leeuum/primitive-gallery/main/images/speed-taxi.gif" width="100%" alt="Four copies of a red taxi building up from rectangles: the original program takes 16.37 s and 44.13 s, primitive-gpu takes 1.27 s and 3.07 s"></a>
 
 - **Video.** Scoring on the graphics card makes a whole video practical, not just a single picture. Give the GUI a video or an image sequence and it rebuilds every frame. In "build on" mode each frame adds new shapes over the frame before, so the picture changes smoothly instead of flickering; in "fresh" mode every frame starts empty and the shapes jump around.
 
@@ -70,19 +70,21 @@ The GPU only *ranks* candidates; the winner is drawn again on the CPU with exact
 
 ## Speed
 
-Average time for 50 shapes at a 256-pixel working size (Ryzen 7 2700, RTX 2060):
+Search time for 50 shapes at the default 256-pixel working size, without start-up and saving (Ryzen 7 2700, RTX 2060, `examples/monalisa.png`, mean of 3 seeds):
 
 | Shape | combo | triangle | rect | ellipse | circle | rotated rect | curve | rotated ellipse | polygon |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Seconds | 0.33 | 0.33 | 0.17 | 0.19 | 0.16 | 0.21 | 0.53 | 0.38 | 0.37 |
+| Seconds | 0.24 | 0.15 | 0.09 | 0.12 | 0.11 | 0.11 | 0.22 | 0.25 | 0.24 |
 
 Compared with the original Go program on the same machine (200 shapes of one kind on `examples/monalisa.png`, default settings, whole run including start-up and saving, all CPU cores for the original). Both reach about the same final score:
 
 | Shape | Original | This port | Faster by |
 | --- | ---: | ---: | ---: |
-| triangle | 6.0 s | 1.3 s | 4.6x |
-| rotated rect | 5.3 s | 0.8 s | 6.5x |
-| curve | 7.4 s | 2.1 s | 3.5x |
+| triangle | 5.8 s | 0.64 s | 9x |
+| rotated rect | 5.1 s | 0.61 s | 8x |
+| curve | 7.1 s | 1.1 s | 6.5x |
+
+Short runs like these are partly start-up time (about 0.3 s to open the graphics card). On longer runs the gap grows: see the taxi video above.
 
 ## Building
 
@@ -131,6 +133,7 @@ GPU search tuning:
 | `k` | 64 | nudges each chain tries per GPU round |
 | `seed` | clock | random seed; the same seed and the same `-j` give the same picture |
 | `raster` | gpu | who draws the candidate shapes: `gpu` or `cpu` (the older path) |
+| `search` | gpu | where the search runs: `gpu` also makes and picks the candidates on the GPU (every shape mode, without creative rules), `cpu` makes them on the CPU; the same seed gives a different picture on each |
 | `check` | off | also score every candidate exactly on the CPU and report the GPU's error (slow) |
 
 Creative rules for the shapes (all off by default):
@@ -165,17 +168,16 @@ target/release/primitive-gui -lan        # also lets your phone or laptop open t
 
 By default only this computer can open the page. With `-lan`, any device on the same network can use it, and the program prints the address to open there.
 
-- **Input:** an image, a video, or a folder of pictures (an image sequence). "Open…" shows the pictures and videos in the home folder of the computer the program runs on, or uploads files from the device you use.
-- **Stopping:** "Shapes" sets the most shapes per picture, "Stop at match" stops a picture once that much of it is matched (in percent, so dark and bright frames end up equally finished), "Lowest score" lets dark or nearly flat frames stop early, and "Fewest shapes" sets the least shapes a picture gets before that.
-- **Shape rules:** the same creative rules as the command line (direction, size, proportions, grid), plus an area that you paint on the picture. The painted area either keeps the shapes inside it, or marks where the small shapes go while the rest gets big shapes.
-- **Keyframes (still pictures):** the shape timeline under the picture has a numbered playhead. The dot beside a setting, or beside the painted area, sets a keyframe at the playhead. Its colour shows the state: yellow means a keyframe on this shape, green means keyframes elsewhere, and orange means the value changed but has no keyframe. Number settings change smoothly between keyframes. Changing, moving or deleting a keyframe keeps the shapes before it and builds the rest again when you press Play. Right-click a setting to reset it, insert or delete a keyframe, clear its keyframes, or copy and paste its value.
-- **Export:** PNG, JPG, SVG or a timelapse, at any size up to 4K without a new search. A still picture exports the shapes up to the playhead.
-- **Save files:** Save in the settings panel writes a `.primitive` file to go on with your work later: the settings, the keyframes, the painted areas, the shapes made so far on a still picture, and where the source file is on the computer. Tick "Include original picture" to put a copy of the picture in it too. Videos are never copied in, and they build again from the start. If the source has moved, the program asks you to find it. A save file holds a folder path, so it is for your own use.
-- **Where files go:** the first time you press Save, Export or Render, the file browser asks for a folder (inside your home folder) and can make a new one. Tick "Always use this folder" and that button uses it from then on; each button keeps its own folder, and the Export section lists them to change or forget. If a file of the same name is there, Save and Export ask whether to overwrite it or save a new one next to it. "Download to this device" sends the file to the browser instead, which is handy from a phone.
-- **Recipes:** PNG and SVG exports hold their recipe: the settings, the keyframes and the painted areas, with no file names, so it is safe to share. Drop one onto the page to open it with or without its recipe, or pick it with Load to put its recipe on the picture you have open. Load also takes older recipe `.json` files. Websites and chat apps often remove this data from pictures, so send the file itself (for example in a zip) to keep it.
-- **Videos:** every loop adds more shapes to each frame. Each frame can start fresh or build on the one before.
-- **Loop video:** in "build on" mode, makes a video that joins up when it plays in a loop. Every frame is built a second time, starting on the last frame's picture, so the end turns into the start like any other two frames.
-- **Render:** saves an MP4 or WebM (with the original sound), a GIF, or an image sequence into the folder you pick. "Download to this device" saves it to `primitive` in your Videos folder (Movies on a Mac) and downloads it. Existing renders are never overwritten.
+- **Input:** an image, a video, or a folder of pictures (an image sequence). "Open…" browses the home folder of the computer the program runs on, or uploads files from the device you use.
+- **Stopping:** stop each picture at a number of shapes, at a match percentage, or at a score. "Fewest shapes" sets a minimum first.
+- **Shape rules:** the command-line rules (direction, size, proportions, grid), plus an area you paint on the picture. Shapes either stay inside it, or the small shapes go there and the rest gets big shapes. "Load mask" uses a black and white video or a folder of pictures instead, so the area can follow something that moves.
+- **Keyframes (still pictures):** click the dot beside a setting or the painted area to set a keyframe at the playhead. Yellow: keyframe on this shape. Green: keyframes elsewhere. Orange: changed but not keyed. Number settings change smoothly between keyframes. Right-click a setting for more options.
+- **Export:** PNG, JPG, SVG or a timelapse, at any size up to 4K, without a new search.
+- **Save files:** a `.primitive` file keeps the settings, keyframes, painted areas and shapes so far, so you can carry on later. It can include the original picture; videos build again from the start. It stores a folder path, so keep it for your own use.
+- **Where files go:** Save, Export and Render each ask for a folder the first time and can remember it. "Download to this device" sends the file to the browser instead, which is handy from a phone.
+- **Recipes:** PNG and SVG exports carry their settings, keyframes and painted areas (no file names). Drop one onto the page to reuse it. Websites and chat apps often strip this data, so send the file itself (for example in a zip).
+- **Videos:** each frame starts fresh or builds on the one before. "Loop video" makes the last frame lead back into the first.
+- **Render:** MP4 or WebM (with the original sound), GIF, or an image sequence. Existing renders are never overwritten.
 
 **Security:** the GUI has no password. By default it listens on this computer only. With `-lan` it listens on all network interfaces, so anyone on your network can use it and see your pictures: use `-lan` only on a network you trust, and never expose its port to the internet. To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -192,6 +194,7 @@ To add a shape, add a variant to the `Shape` enum in `rust/src/shapes.rs`, handl
 ## Credits
 
 - **Michael Fogleman** created the original [primitive](https://github.com/fogleman/primitive) algorithm and Go program (MIT licence). This port follows its design, flags and shape modes.
+- **Rcidshacker**'s CUDA port, [primitive-gpu](https://github.com/Rcidshacker/primitive-gpu) (MIT licence), showed that the whole shape search can run on the graphics card without a trip back to the CPU between rounds. This port's GPU search (`search.wgsl`) is built on that idea, with its own code.
 - The pictures in the `examples` folder are public domain or CC0. See [examples/CREDITS.md](examples/CREDITS.md).
 - The film and TV frames in the gallery belong to their owners. See the [gallery repository](https://github.com/Leeuum/primitive-gallery).
 - Written with **Claude**, using [Claude Code](https://claude.com/claude-code).

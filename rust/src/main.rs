@@ -96,6 +96,10 @@ GPU search tuning:
   -seed <n>      random seed (default: from the clock)
   -raster <cpu|gpu>  who draws the candidate shapes (default gpu); cpu is
                  the older path, kept for comparison
+  -search <gpu|cpu>  where the search runs (default gpu): gpu makes and
+                 picks the candidates on the GPU too (every shape mode,
+                 without creative rules); cpu makes them on the CPU. The same seed
+                 gives a different picture on each
   -check         also score every candidate exactly on the CPU and print
                  how far the GPU scores are off (slow)",
         shapes::MODE_NAMES
@@ -118,7 +122,7 @@ fn parse_args() -> Args {
         repeat: 0,
         target_score: 0.0,
         log: 0,
-        search: SearchConfig { chains: 16, random: 1000, age: 100, k: 64, gpu_draw: true, check: false, metric: Metric::Squared },
+        search: SearchConfig { chains: 16, random: 1000, age: 100, k: 64, gpu_draw: true, gpu_search: true, check: false, metric: Metric::Squared },
         seed: None,
         cons: Constraints::default(),
         shrink: false,
@@ -248,6 +252,14 @@ fn parse_args() -> Args {
             "age" => a.search.age = num(&value).max(1) as usize,
             "k" => a.search.k = num(&value).max(1) as usize,
             "seed" => a.seed = Some(num(&value) as u64),
+            "search" => match value.as_str() {
+                "cpu" => a.search.gpu_search = false,
+                "gpu" => a.search.gpu_search = true,
+                _ => {
+                    eprintln!("ERROR: -search must be gpu or cpu");
+                    usage();
+                }
+            },
             "raster" => match value.as_str() {
                 "cpu" => a.search.gpu_draw = false,
                 "gpu" => a.search.gpu_draw = true,
@@ -486,6 +498,26 @@ fn main() {
     }
     if check {
         print_check(&model.check);
+    }
+    // Self-check of the GPU search: the score it expected for each shape
+    // against the exact score. For kinds 1 to 5 any difference is a bug, so
+    // it is always told. Kinds 6 to 8 are only close (see search.wgsl).
+    let sc = model.search_check;
+    if sc.differ > 0 || (log >= 1 && sc.shapes > 0) {
+        eprintln!("gpu search: {} shapes, {} differ from exact (max |diff| {})", sc.shapes, sc.differ, sc.max_abs_diff);
+    }
+    if log >= 1 && sc.near_shapes > 0 {
+        eprintln!(
+            "gpu search: {} curve/rotated ellipse/polygon shapes, max relative diff from exact {:.4}",
+            sc.near_shapes, sc.near_max_rel
+        );
+    }
+    // End-of-run self-check: the running error against a full recompute
+    // of the final canvas. Any difference is a bug, so it is always told.
+    if let Some((running, exact, r, e)) = model.self_check() {
+        eprintln!("WARNING: self-check failed: running score {running:.6} but the final canvas scores {exact:.6} (error {r} vs {e})");
+    } else if log >= 1 {
+        eprintln!("self-check: final score matches a full recompute");
     }
     if log >= 2 {
         print_timings(&model.times, start.elapsed().as_secs_f64(), rayon::current_num_threads());

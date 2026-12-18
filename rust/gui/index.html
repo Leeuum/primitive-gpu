@@ -17,7 +17,7 @@
       <div id="overlay"><canvas id="mask-canvas"></canvas><div id="spot-dot"></div></div>
       <div id="drop-hint">
         <div class="big">Drop an image, a video, or a folder of pictures here</div>
-        <div>or <button id="pick-browse">browse the computer</button> <button id="pick">upload files</button> <button id="pick-folder">upload a folder</button></div>
+        <div>or <button id="pick-browse">browse the computer</button> <button id="pick">upload files</button> <button id="pick-folder">upload a folder</button> <button id="pick-camera">use the camera</button></div>
         <div class="small">Pick several pictures to load them as an image sequence.</div>
       </div>
       <div id="slots" hidden></div>
@@ -29,8 +29,10 @@
       <span id="info"></span>
       <span class="grow"></span>
       <button id="save-frame" hidden title="Save the frame on screen as one picture, at the output size. It is a JPG or SVG when File type is that kind of image sequence, and a PNG otherwise.">Save frame</button>
-      <button id="snapshot" disabled title="Keep the picture on screen, its settings and the painted area in a slot at the top left. Press 1 to 8 to view a slot.">Snapshot</button>
+      <button id="snapshot" disabled title="Keep the picture on screen, its settings, keyframes, painted area and seed in a slot at the top left. Press 1 to 8 to look at a slot. Right-click a slot to apply its settings to your work.">Snapshot</button>
       <button id="hold-original" disabled title="Hold to see the original picture">Original</button>
+      <span id="cam-bar" hidden title="How many camera frames a second go to the program. Fewer frames give it more time to add shapes to each one.">Camera <input id="cam-fps" type="number" min="1" max="60" step="1" value="30"> fps</span>
+      <button id="camera" title="Use the camera of this device as a live picture. Each new frame is painted on top of the picture so far.">Camera</button>
       <button id="open" title="Load another file: browse the computer the program runs on, or upload from this device">Open…</button>
     </div>
     <div id="timeline-row" hidden>
@@ -71,7 +73,8 @@
       <label>Alpha <span class="hint">0 = let it choose</span>
         <span class="pair"><input type="range" id="alpha-range" min="0" max="255"><input type="number" id="alpha" min="0" max="255"></span>
       </label>
-      <label>Extra shapes per step <input type="number" id="repeat" min="0" max="100"></label>
+      <!-- Hidden for now: the extra shapes are lower quality. The worker keeps it at 0. -->
+      <label hidden>Extra shapes per step <input type="number" id="repeat" min="0" max="100"></label>
     </details>
 
     <details class="sec" id="rules-box">
@@ -109,6 +112,8 @@
       <label class="radio"><input type="checkbox" id="mask-invert"> invert the painted area</label>
       <div id="mask-row">
         <span class="pair"><button id="mask-paint">Paint area</button><button id="mask-clear" disabled>Clear area</button></span>
+        <div id="mask-file-row"><button id="mask-load" disabled>Load mask…</button><button id="mask-remove" hidden>Remove mask</button></div>
+        <div class="hint" id="mask-file-info" hidden></div>
         <div id="mask-tools" hidden>
           <label>Brush size <input type="range" id="mask-brush" min="2" max="40" value="12"></label>
           <label class="radio"><input type="checkbox" id="mask-erase"> erase</label>
@@ -166,9 +171,23 @@
 
     <details class="sec" id="video-mode" open hidden>
       <summary>Video frames</summary>
-      <label class="radio"><input type="radio" name="frames" value="fresh"> start each frame fresh</label>
-      <label class="radio"><input type="radio" name="frames" value="build"> build on the previous frame</label>
+      <label>Mode
+        <select id="frames">
+          <option value="fresh">FRESH</option>
+          <option value="build">BUILD</option>
+          <option value="reuse">REUSE</option>
+        </select>
+      </label>
+      <label id="reuse-add-row" hidden>New shapes
+        <select id="reuse_add">
+          <option value="topup">top up to Shapes</option>
+          <option value="fixed">a fixed number per frame</option>
+        </select>
+      </label>
+      <label id="reuse-new-row" hidden>New shapes per frame <input type="number" id="reuse_new" min="1" max="100000"></label>
+      <label class="radio" id="reuse-nudge-row" hidden><input type="checkbox" id="reuse_nudge"> move reused shapes to fit</label>
       <label class="radio" id="realtime-row" hidden><input type="checkbox" id="realtime"> build in real time</label>
+      <label class="radio" id="bg-save-row" hidden><input type="checkbox" id="bg_save"> save pictures in the background</label>
       <label class="radio" id="loop-row" hidden><input type="checkbox" id="loop_video"> loop video</label>
       <label id="fps-row" hidden>Frame rate (fps) <input type="number" id="seq_fps" min="1" max="240" step="any"></label>
     </details>

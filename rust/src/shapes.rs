@@ -308,6 +308,28 @@ impl Shape {
         (0..=8).contains(&t)
     }
 
+    /// Whether shape mode `t` can be searched for wholly on the GPU
+    /// (search.wgsl, `Model::step_gpu`).
+    pub fn gpu_search_supported(t: i32) -> bool {
+        (0..=8).contains(&t)
+    }
+
+    /// A shape from its numbers in a search.wgsl `State` (see the top of
+    /// that file); `s[11]` is the kind. Kinds 6 to 8 hold f32 bits.
+    pub fn from_gpu_search(s: &[i32; 12]) -> Shape {
+        let f = |i: usize| f32::from_bits(s[i] as u32) as f64;
+        match s[11] {
+            1 => Shape::Triangle { x1: s[0], y1: s[1], x2: s[2], y2: s[3], x3: s[4], y3: s[5] },
+            2 => Shape::Rectangle { x1: s[0], y1: s[1], x2: s[2], y2: s[3] },
+            t @ (3 | 4) => Shape::Ellipse { x: s[0], y: s[1], rx: s[2], ry: s[3], circle: t == 4 },
+            5 => Shape::RotatedRectangle { x: s[0], y: s[1], sx: s[2], sy: s[3], angle: s[4] },
+            6 => Shape::Quadratic { x1: f(0), y1: f(1), x2: f(2), y2: f(3), x3: f(4), y3: f(5), width: 0.5 },
+            7 => Shape::RotatedEllipse { x: f(0), y: f(1), rx: f(2), ry: f(3), angle: f(4) },
+            8 => Shape::Polygon { x: [f(0), f(2), f(4), f(8)], y: [f(1), f(3), f(5), f(9)] },
+            t => panic!("shape kind {t} has no GPU search"),
+        }
+    }
+
     /// The shape as a record for raster_score.wgsl, or None if that program
     /// cannot draw this kind yet. The one-time setup math is done here so it
     /// matches the CPU rasterizer.
@@ -460,7 +482,7 @@ impl Shape {
                 } else if y1 == y2 {
                     (None, Some([x1, x2, x3, y3, y1]))
                 } else {
-                    let x4 = x1 + ((y2 - y1) as f64 / (y3 - y1) as f64 * (x3 - x1) as f64) as i32;
+                    let x4 = x1 + (y2 - y1) * (x3 - x1) / (y3 - y1);
                     (Some([x1, y1, x2, x4, y2]), Some([x2, x4, x3, y3, y2]))
                 };
                 if let Some(b) = bottom {
@@ -609,22 +631,18 @@ impl Shape {
 }
 
 pub(crate) fn triangle_valid(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32) -> bool {
-    const MIN_DEGREES: f64 = 15.0;
-    let angle = |ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32| {
-        let (mut ux, mut uy) = ((bx - ax) as f64, (by - ay) as f64);
-        let (mut vx, mut vy) = ((cx - ax) as f64, (cy - ay) as f64);
-        let d1 = (ux * ux + uy * uy).sqrt();
-        let d2 = (vx * vx + vy * vy).sqrt();
-        ux /= d1;
-        uy /= d1;
-        vx /= d2;
-        vy /= d2;
-        (ux * vx + uy * vy).acos().to_degrees()
+    // Every corner must be wider than 15 degrees. A wider angle has a
+    // smaller cosine, so compare cosines and skip the slow `acos`.
+    // A repeated point gives NaN, which fails the test, as before.
+    const COS_MIN: f64 = 0.965_925_826_289_068_3; // cos(15 degrees)
+    let cos_at = |ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32| {
+        let (ux, uy) = ((bx - ax) as f64, (by - ay) as f64);
+        let (vx, vy) = ((cx - ax) as f64, (cy - ay) as f64);
+        (ux * vx + uy * vy) / ((ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt())
     };
-    let a1 = angle(x1, y1, x2, y2, x3, y3);
-    let a2 = angle(x2, y2, x1, y1, x3, y3);
-    let a3 = 180.0 - a1 - a2;
-    a1 > MIN_DEGREES && a2 > MIN_DEGREES && a3 > MIN_DEGREES
+    cos_at(x1, y1, x2, y2, x3, y3) < COS_MIN
+        && cos_at(x2, y2, x1, y1, x3, y3) < COS_MIN
+        && cos_at(x3, y3, x1, y1, x2, y2) < COS_MIN
 }
 
 pub(crate) fn quadratic_valid(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) -> bool {
@@ -666,7 +684,9 @@ fn rasterize_triangle(
     } else if y1 == y2 {
         triangle_top(x1, y1, x2, y2, x3, y3, buf);
     } else {
-        let x4 = x1 + ((y2 - y1) as f64 / (y3 - y1) as f64 * (x3 - x1) as f64) as i32;
+        // Whole-number division (cut toward zero), so that the GPU search
+        // (search.wgsl record_triangle) gets the same split.
+        let x4 = x1 + (y2 - y1) * (x3 - x1) / (y3 - y1);
         triangle_bottom(x1, y1, x2, y2, x4, y2, buf);
         triangle_top(x2, y2, x4, y2, x3, y3, buf);
     }
@@ -719,30 +739,37 @@ fn triangle_top(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, buf: &mut 
     }
 }
 
-/// Sine and cosine of a whole number of degrees. Angles from -720 to 1080
-/// come from a table that is filled once with the same call as the
-/// fallback, so the result is the same either way.
-fn sin_cos_deg(angle: i32) -> (f64, f64) {
-    const LO: i32 = -720;
-    const N: usize = 1801;
-    static TABLE: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
-    let calc = |a: i32| (a as f64).to_radians().sin_cos();
-    let i = angle.wrapping_sub(LO) as u32 as usize;
-    if i < N {
-        TABLE.get_or_init(|| (0..N as i32).map(|k| calc(LO + k)).collect())[i]
-    } else {
-        calc(angle)
-    }
+/// Bits after the point in `sin_table`.
+pub(crate) const SIN_BITS: i32 = 15;
+
+/// Sine of 0..359 whole degrees as whole numbers, `round(sin * 2^SIN_BITS)`.
+/// Rotated rectangle corners use only whole-number math with this table, so
+/// the GPU search (search.wgsl, which gets a copy) finds the same corners.
+pub(crate) fn sin_table() -> &'static [i32; 360] {
+    static TABLE: std::sync::OnceLock<[i32; 360]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|a| ((a as f64).to_radians().sin() * (1 << SIN_BITS) as f64).round() as i32)
+    })
+}
+
+/// WGSL constants `SIN_BITS` and `SIN_TABLE`, the same table, for search.wgsl.
+pub(crate) fn sin_table_wgsl() -> String {
+    let nums: Vec<String> = sin_table().iter().map(|v| v.to_string()).collect();
+    format!("const SIN_BITS: i32 = {SIN_BITS};\nconst SIN_TABLE = array<i32, 360>({});\n", nums.join(", "))
 }
 
 /// The 4 corners of a rotated rectangle in whole image coordinates. Shared
-/// by rasterize_rotated_rect and gpu_record so that they always agree.
+/// by rasterize_rotated_rect and gpu_record so that they always agree; the
+/// same math is in search.wgsl (`rr_corners`). Each corner offset is
+/// (+-sx * cos -+ sy * sin) / 2, cut toward zero.
 #[inline]
 pub(crate) fn rotated_rect_corners(x: i32, y: i32, sx: i32, sy: i32, angle: i32) -> [(i32, i32); 4] {
-    let (hx, hy) = (sx as f64 / 2.0, sy as f64 / 2.0);
-    let (s, c) = sin_cos_deg(angle);
-    let corner = |px: f64, py: f64| ((px * c - py * s) as i32 + x, (px * s + py * c) as i32 + y);
-    [corner(-hx, -hy), corner(hx, -hy), corner(hx, hy), corner(-hx, hy)]
+    let t = sin_table();
+    let a = angle.rem_euclid(360) as usize;
+    let (s, c) = (t[a], t[(a + 90) % 360]);
+    let d = 2 << SIN_BITS;
+    let corner = |px: i32, py: i32| ((px * c - py * s) / d + x, (px * s + py * c) / d + y);
+    [corner(-sx, -sy), corner(sx, -sy), corner(sx, sy), corner(-sx, sy)]
 }
 
 #[allow(clippy::too_many_arguments)]
