@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>primitive</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="phone.css">
 </head>
 <body>
 <div id="app">
@@ -73,8 +74,6 @@
       <label>Alpha <span class="hint">0 = let it choose</span>
         <span class="pair"><input type="range" id="alpha-range" min="0" max="255"><input type="number" id="alpha" min="0" max="255"></span>
       </label>
-      <!-- Hidden for now: the extra shapes are lower quality. The worker keeps it at 0. -->
-      <label hidden>Extra shapes per step <input type="number" id="repeat" min="0" max="100"></label>
     </details>
 
     <details class="sec" id="rules-box">
@@ -258,5 +257,6 @@
   </div>
 </dialog>
 <script src="app.js"></script>
+<script src="phone.js"></script>
 </body>
 </html>

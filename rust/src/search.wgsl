@@ -244,6 +244,12 @@ fn record_triangle(s: State) -> Cand {
     let y2 = v1.y;
     let x3 = v2.x;
     let y3 = v2.y;
+    // All corners on one row: not drawn, as in shapes.rs.
+    if (y1 == y3) {
+        c.y0 = 0;
+        c.y1 = -1;
+        return c;
+    }
     var has_bottom = true;
     var has_top = true;
     var bp = array<i32, 5>(0, 0, 0, 0, 0);

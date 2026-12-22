@@ -114,7 +114,7 @@ function send(obj) {
 
 // -------------------------------------------------------------- settings
 
-const NUM = ["count", "min_count", "mode", "alpha", "work_size", "out_w", "out_h", "repeat", "chains", "random", "age", "k", "frame_digits", "frame_start", "c_grid", "reuse_new"];
+const NUM = ["count", "min_count", "mode", "alpha", "work_size", "out_w", "out_h", "chains", "random", "age", "k", "frame_digits", "frame_start", "c_grid", "reuse_new"];
 const FLOAT = ["stop_floor", "seq_fps", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_min_ratio", "c_max_ratio"];
 const TEXT = ["background", "metric", "c_angle", "c_area", "out_preset", "export_fmt", "name_pattern", "reuse_add"];
 const ALL = NUM.concat(FLOAT, TEXT);
@@ -381,6 +381,19 @@ async function openSave(save, { source = null, settings = false, asked = false }
   }
 }
 
+// The recipe in use now, or null.
+async function currentRecipe() {
+  try {
+    const r = await fetch("/recipe");
+    return r.ok ? await r.json() : null;
+  } catch (e) { return null; }
+}
+// Call before a recipe replaces the work: phone.js keeps an undo step.
+async function beforeChange() {
+  if (document.body.classList.contains("phone"))
+    document.dispatchEvent(new CustomEvent("pg-before-change", { detail: await currentRecipe() }));
+}
+
 // Sends a recipe (or older settings file) to the program, after asking
 // about the work it would throw away.
 async function loadRecipe(data, name) {
@@ -395,6 +408,7 @@ async function loadRecipe(data, name) {
       !(await ask("recipe-restart", "Loading this recipe starts the picture again and throws away its shapes. Go on?"))) return;
   if (st && st.kind === "video" && ("build_on" in s || "reuse" in s) && (!!s.build_on !== cur.build_on || !!s.reuse !== cur.reuse) && st.has_work &&
       !(await ask("switch-frames", "These settings switch how video frames are built. That clears the shapes of every frame. Go on?"))) return;
+  await beforeChange();
   lastEdit = 0;
   send({ t: "recipe", r: data });
   if (hasKeys && !image) tell("This recipe has keyframes. Keyframes work only on a still picture, so they were left out. Open a still picture and load the recipe again to use them.");
@@ -708,6 +722,7 @@ function savedNote(text) {
   $("saved-note").textContent = text;
   clearTimeout(noteTimer);
   noteTimer = setTimeout(() => { $("saved-note").textContent = ""; }, 10000);
+  document.dispatchEvent(new CustomEvent("pg-note", { detail: text }));   // phone.js: short notice
 }
 // The Folders list in the Export section.
 function showFolders() {
@@ -831,8 +846,13 @@ $("open").onclick = () => openBrowser();
 // chosen frame rate and sends each as a JPEG to /camera. The program paints
 // each new frame on top of the picture so far. Browsers allow the camera
 // only on localhost or https, so not over plain http from a phone.
-const cam = { stream: null, video: null, canvas: null, timer: 0, seen: false, starting: false, gen: 0 };
+const cam = { stream: null, video: null, canvas: null, timer: 0, seen: false, starting: false, gen: 0, facing: "" };
 const CAM_SIZE = 640; // longest side of a sent frame
+
+// `facing` is "user" (front) or "environment" (back); empty takes the camera
+// the browser picks. `exact` fails when there is no such camera.
+const openCamera = (facing, exact) => navigator.mediaDevices.getUserMedia({
+  video: facing ? { facingMode: exact ? { exact: facing } : { ideal: facing } } : true, audio: false });
 
 async function startCamera() {
   if (cam.stream || cam.starting) return;
@@ -842,19 +862,10 @@ async function startCamera() {
     return;
   }
   cam.starting = true;
-  let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-    const v = document.createElement("video");
-    v.muted = true;
-    v.playsInline = true;
-    v.srcObject = stream;
-    await v.play();
-    // The camera is unplugged or another program takes it.
-    stream.getVideoTracks().forEach((t) => (t.onended = () => { if (cam.stream === stream) stopCamera(); }));
-    Object.assign(cam, { stream, video: v, seen: false });
+    await useStream(await openCamera(cam.facing));
+    cam.seen = false;
   } catch (e) {
-    if (stream) stream.getTracks().forEach((t) => t.stop());
     tell(`Could not open the camera: ${e.message || e.name}`);
     return;
   } finally {
@@ -862,6 +873,52 @@ async function startCamera() {
   }
   camLoop(++cam.gen);
   render();
+}
+
+// Makes an opened camera the one that frames are taken from.
+async function useStream(stream) {
+  try {
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.srcObject = stream;
+    await v.play();
+    // The camera is unplugged or another program takes it.
+    stream.getVideoTracks().forEach((t) => (t.onended = () => { if (cam.stream === stream) stopCamera(); }));
+    Object.assign(cam, { stream, video: v });
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw e;
+  }
+}
+
+// Front camera to back camera, or the other way. The picture goes on: the new
+// frames are painted on top. Many phones cannot open two cameras at once, so
+// the old one is closed first, and opened again when there is no other.
+// `cam.seen` stays as it is, so a file loaded meanwhile is not replaced.
+async function flipCamera() {
+  if (!cam.stream || cam.starting) return;
+  const now = cam.stream.getVideoTracks()[0].getSettings().facingMode || cam.facing || "user";
+  const other = now === "environment" ? "user" : "environment";
+  cam.starting = true;
+  stopCamera();
+  let failed = "";
+  try {
+    try {
+      await useStream(await openCamera(other, true));
+      cam.facing = other;
+    } catch (e) {
+      failed = e.name === "OverconstrainedError" || e.name === "NotFoundError" ? "This device has no other camera." : `Could not switch the camera: ${e.message || e.name}`;
+      await useStream(await openCamera(now));
+    }
+  } catch (e) {
+    failed = `Could not open the camera again: ${e.message || e.name}`;
+  } finally {
+    cam.starting = false;
+  }
+  if (cam.stream) camLoop(++cam.gen);
+  render();
+  if (failed) tell(failed);
 }
 
 function stopCamera() {
@@ -934,19 +991,22 @@ $("restart").onclick = async () => {
 
 let exporting = false; // a single-image export is downloading
 
-$("render").onclick = async () => {
+$("render").onclick = () => doRender();
+// `to`: "download" sends the file to this device. Else the set folder, or ask.
+async function doRender(to = null) {
   if (!st) return;
   if (st.render) { send({ t: "cancel" }); myRender = false; return; }
   if (st.kind === "video") {
-    const dir = await folderFor("render");
+    const dir = to || await folderFor("render");
     if (!dir) return;
     // Download: render into the default folder and download it at the end.
     myRender = dir === "download";
+    downloaded = st.render_file;   // an older render must not download again
     send(myRender ? { t: "render" } : { t: "render", dir: dir.path });
     return;
   }
   const fmt = $("export_fmt").value;
-  const dir = await folderFor("export");
+  const dir = to || await folderFor("export");
   if (!dir) return;
   exporting = true;
   $("render").disabled = true;
@@ -970,15 +1030,16 @@ $("render").onclick = async () => {
   }
   exporting = false;
   render();
-};
+}
 
 // A video: save only the frame on screen as one picture.
 let savingFrame = false;
-$("save-frame").onclick = async () => {
+$("save-frame").onclick = () => saveFrame();
+async function saveFrame(to = null) {
   if (!st || st.kind !== "video" || savingFrame) return;
   const seq = $("export_fmt").value;
   const fmt = seq === "jpg-seq" ? "jpg" : seq === "svg-seq" ? "svg" : "png";
-  const dir = await folderFor("export");
+  const dir = to || await folderFor("export");
   if (!dir) return;
   savingFrame = true;
   render();
@@ -1000,7 +1061,7 @@ $("save-frame").onclick = async () => {
   }
   savingFrame = false;
   render();
-};
+}
 
 function saveBlob(blob, name) {
   const a = document.createElement("a");
@@ -1135,6 +1196,7 @@ async function applySlot(i) {
   if (!image && ("build_on" in r.settings || "reuse" in r.settings) && (!!r.settings.build_on !== cur.build_on || !!r.settings.reuse !== cur.reuse) && st.has_work &&
       !(await ask("switch-frames", "These settings switch how video frames are built. That clears the shapes of every frame. Go on?"))) return;
   closeSlot();
+  await beforeChange();
   lastEdit = 0;
   const msg = { t: "recipe", r };
   if (image && s.image && s.shapes != null) msg.play_to = s.shapes;
@@ -1182,7 +1244,9 @@ function keyNear(e) {
 tl.addEventListener("pointerdown", (e) => {
   closeSlot();
   tl.setPointerCapture(e.pointerId);
-  if (inKeyLane(e)) {
+  // On the phone the top lane alone is too thin for a finger.
+  const thumb = document.body.classList.contains("phone") && keyNear(e) === undefined;
+  if (inKeyLane(e) && !thumb) {
     // Pressing on a diamond picks it up. A drag moves it. The playhead
     // stays where it is. Empty space here does nothing.
     const near = keyNear(e);
@@ -1213,7 +1277,7 @@ tl.addEventListener("pointerup", (e) => {
 // playhead. Yellow field = a key on this shape, green = keys elsewhere,
 // orange = changed here but not keyed yet.
 
-const KEYABLE = ["mode", "alpha", "repeat", "c_angle", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_shrink",
+const KEYABLE = ["mode", "alpha", "c_angle", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_shrink",
   "c_min_ratio", "c_max_ratio", "c_grid", "c_area", "chains", "random", "age", "k"];
 const keyDots = {};
 let keyDrag = null;
@@ -1530,6 +1594,7 @@ function render() {
   }
   $("render-row").hidden = !rendering;
   if (rendering) {
+    downloaded = null;
     const r = st.render;
     const frameOf = `frame ${Math.min(r.frame + 1, r.frames)} of ${r.frames}`;
     $("render-row").textContent = (st.build_paused ? "Paused. " : "") +
@@ -1586,7 +1651,11 @@ function render() {
     a.textContent = "Download as a zip file";
     a.download = `${st.render_file}.zip`;
     link.append(a);
-    myRender = false;
+    if (myRender && downloaded !== st.render_file) {
+      downloaded = st.render_file;
+      myRender = false;
+      a.click();
+    }
   } else if (st.render_file) {
     const url = `/download/${encodeURIComponent(st.render_file)}`;
     link.innerHTML = "";
@@ -1607,6 +1676,7 @@ function render() {
   } else {
     link.innerHTML = "";
   }
+  document.dispatchEvent(new Event("pg-render"));   // phone.js: its own bars
 }
 
 window.addEventListener("resize", () => { if (st && (st.video || (st.kind === "image" && st.ready))) drawTimeline(); placeOverlay(); });
@@ -1665,7 +1735,6 @@ const TIPS = {
   background: ["Background","Color of the canvas under the first shape. Empty: the average color of the picture. Restart to apply."],
   "work-range": ["Working size","Size the picture is shrunk to while the program searches (long side, in pixels). The final picture is drawn again at the output size. Restart to apply.","Finds finer detail, but slower.","Faster, but rougher."],
   out_preset: ["Output size","Size of the exported picture or video. Shapes are drawn again at this size, so a big output stays sharp. Custom: the picture fits inside the width and height you type and keeps its shape."],
-  repeat: ["Extra shapes per step","After each new shape, tries to add up to this many more by nudging it. It stops early when an extra shape does not help. 0: off.","Many shapes faster, but the extra ones are a bit worse.","Slower, but better shapes."],
   frames: ["Mode",["How each frame of a video starts.",
     ["FRESH","Each frame starts empty, and the shapes jump around."],
     ["BUILD","New shapes go over the previous frame, so the picture changes smoothly."],

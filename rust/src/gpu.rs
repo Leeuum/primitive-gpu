@@ -161,13 +161,6 @@ struct SearchBufs {
     params_random: wgpu::Buffer,
     params_climb: wgpu::Buffer,
     chains: wgpu::Buffer,
-    // Only used through the bind groups; kept here to show what they hold.
-    #[allow(dead_code)]
-    states: wgpu::Buffer,
-    #[allow(dead_code)]
-    cands: wgpu::Buffer,
-    #[allow(dead_code)]
-    results: wgpu::Buffer,
     readback: wgpu::Buffer,
     /// `GpuRules`, and the mask and detail area (`Rules::gpu_data`).
     rules: wgpu::Buffer,
@@ -804,9 +797,6 @@ impl Gpu {
             params_random,
             params_climb,
             chains: chains_buf,
-            states,
-            cands: cands_buf,
-            results,
             readback,
             rules,
             rule_data,

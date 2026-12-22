@@ -97,9 +97,9 @@ GPU search tuning:
   -raster <cpu|gpu>  who draws the candidate shapes (default gpu); cpu is
                  the older path, kept for comparison
   -search <gpu|cpu>  where the search runs (default gpu): gpu makes and
-                 picks the candidates on the GPU too (every shape mode,
-                 without creative rules); cpu makes them on the CPU. The same seed
-                 gives a different picture on each
+                 picks the candidates on the GPU too (every shape mode);
+                 cpu makes them on the CPU. The same seed gives a
+                 different picture on each
   -check         also score every candidate exactly on the CPU and print
                  how far the GPU scores are off (slow)",
         shapes::MODE_NAMES

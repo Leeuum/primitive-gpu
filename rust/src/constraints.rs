@@ -23,18 +23,6 @@ pub enum AngleRule {
     Around,
 }
 
-impl AngleRule {
-    pub fn parse(s: &str) -> Option<AngleRule> {
-        match s {
-            "free" => Some(AngleRule::Free),
-            "fixed" => Some(AngleRule::Fixed),
-            "toward" => Some(AngleRule::Toward),
-            "around" => Some(AngleRule::Around),
-            _ => None,
-        }
-    }
-}
-
 /// The area where shapes may be, at the working size.
 #[derive(Debug, PartialEq)]
 pub struct Mask {

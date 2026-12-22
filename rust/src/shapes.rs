@@ -475,6 +475,9 @@ impl Shape {
                     v.swap(1, 2);
                 }
                 let [(x1, y1), (x2, y2), (x3, y3)] = v;
+                if y1 == y3 {
+                    return Some(c);
+                }
                 // Widening part: apex, end columns, end row; narrowing part:
                 // start columns, apex, start row (the start row is not drawn).
                 let (bottom, top) = if y2 == y3 {
@@ -678,6 +681,11 @@ fn rasterize_triangle(
     if y2 > y3 {
         std::mem::swap(&mut x2, &mut x3);
         std::mem::swap(&mut y2, &mut y3);
+    }
+    // All corners on one row (the grid rule can do that): no area, not drawn.
+    // Same in gpu_record and search.wgsl record_triangle.
+    if y1 == y3 {
+        return;
     }
     if y2 == y3 {
         triangle_bottom(x1, y1, x2, y2, x3, y3, buf);

@@ -36,14 +36,14 @@ const MAX_DECODE_BYTES: f64 = 4.0e9;
 /// Settings that can have keyframes on the shape timeline of a still
 /// picture. "mask" is the painted area.
 const KEYABLE: &[&str] = &[
-    "mode", "alpha", "repeat", "c_angle", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_shrink", "c_min_ratio",
+    "mode", "alpha", "c_angle", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_shrink", "c_min_ratio",
     "c_max_ratio", "c_grid", "c_area", "chains", "random", "age", "k", MASK_KEY,
 ];
 const MASK_KEY: &str = "mask";
 /// Number settings that change smoothly from one keyframe to the next. The
 /// other settings keep the value of the last keyframe until the next one.
 const BLENDED: &[&str] = &[
-    "alpha", "repeat", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_min_ratio", "c_max_ratio", "c_grid", "chains",
+    "alpha", "c_angle_deg", "c_angle_step", "c_x", "c_y", "c_min_size", "c_max_size", "c_min_ratio", "c_max_ratio", "c_grid", "chains",
     "random", "age", "k",
 ];
 /// For these settings 0 means "off", so there is no smooth change to or
@@ -182,7 +182,6 @@ pub struct Settings {
     pub frame_start: u64,
     /// Frame rate of an image sequence.
     pub seq_fps: f64,
-    pub repeat: usize,
     pub chains: usize,
     pub random: usize,
     pub age: usize,
@@ -258,7 +257,6 @@ impl Default for Settings {
             frame_digits: 4,
             frame_start: 1,
             seq_fps: 24.0,
-            repeat: 0,
             chains: 16,
             random: 1000,
             age: 100,
@@ -327,9 +325,6 @@ impl Settings {
         self.frame_digits = self.frame_digits.min(10);
         self.frame_start = self.frame_start.min(1_000_000_000);
         self.seq_fps = if self.seq_fps.is_finite() { self.seq_fps.clamp(1.0, 240.0) } else { 24.0 };
-        // "Extra shapes per step" is hidden on the page for now, so old
-        // recipes and save files cannot switch it on unseen.
-        self.repeat = 0;
         self.reuse &= !self.build_on;
         if self.reuse_add != "fixed" {
             self.reuse_add = "topup".into();
@@ -450,6 +445,10 @@ pub enum Cmd {
     /// Go back to the painted area.
     RemoveMaskFile,
     GetMask(oneshot::Sender<Option<MaskData>>),
+    /// A small picture of the open file in this shape mode, as a JPEG (see
+    /// `try_mode`). The second value is the frame of a video, None = the
+    /// one on screen. The answer is None when nothing is open.
+    Try(i32, Option<usize>, oneshot::Sender<Option<Vec<u8>>>),
     /// The recipe (settings, keyframes, painted areas), see `recipe.rs`.
     GetRecipe(oneshot::Sender<serde_json::Value>),
     /// Use a recipe, or the settings of an older settings file. On a still
@@ -862,11 +861,12 @@ pub struct Worker {
     src_dims: (u32, u32),
     error: Option<String>,
     original_version: u64,
+    /// Another number for each loaded file, also one with the same name. It
+    /// starts at the clock time, so a restarted program gives new numbers.
+    load_id: u64,
     status_tx: Arc<watch::Sender<String>>,
     original_tx: watch::Sender<Arc<Vec<u8>>>,
     pics: Arc<PicSlot>,
-    /// Set while the worker has work no page needs to watch (see `is_busy`).
-    busy: Arc<AtomicBool>,
     last_publish: Instant,
     /// Time spent adding the shapes of the picture in the model (shown on
     /// the page next to the match).
@@ -903,6 +903,9 @@ pub struct Worker {
     camera: bool,
     /// Still picture: pause the build at this many shapes (see `Cmd::Recipe`).
     stop_at: Option<usize>,
+    /// The small model for `try_mode`, kept for the next shape mode.
+    /// The text is its score kind.
+    try_model: Option<(Model, String)>,
 }
 
 fn bg_from(background: &str, target: &[u8]) -> [u8; 4] {
@@ -991,7 +994,6 @@ impl Worker {
         status_tx: Arc<watch::Sender<String>>,
         original_tx: watch::Sender<Arc<Vec<u8>>>,
         pics: Arc<PicSlot>,
-        busy: Arc<AtomicBool>,
     ) -> Worker {
         let settings = Settings::default();
         let saver = FrameSaver::new(tmp.join("built"));
@@ -1021,10 +1023,10 @@ impl Worker {
             src_dims: (0, 0),
             error: None,
             original_version: 0,
+            load_id: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             status_tx,
             original_tx,
             pics,
-            busy,
             last_publish: Instant::now(),
             build_time: Duration::ZERO,
             dirty_pic: false,
@@ -1044,6 +1046,7 @@ impl Worker {
             mask_rev: 0,
             camera: false,
             stop_at: None,
+            try_model: None,
         }
     }
 
@@ -1090,15 +1093,7 @@ impl Worker {
             }
             self.tick();
             self.publish(false);
-            self.busy.store(self.is_busy(), Ordering::Relaxed);
         }
-    }
-
-    /// True while loading a video, rendering, or still adding shapes. The
-    /// server does not stop by itself while this is true. Playing a video
-    /// does not count.
-    fn is_busy(&self) -> bool {
-        self.decode.is_some() || self.mask_decode.is_some() || self.render.is_some() || self.idle_wait().is_none() || self.rt_wait().is_some()
     }
 
     fn shutdown(&mut self) {
@@ -1478,6 +1473,13 @@ impl Worker {
             }
             Cmd::GetMask(reply) => {
                 let _ = reply.send(self.mask.clone());
+            }
+            Cmd::Try(mode, frame, reply) => {
+                // The page closed the strip: the answer is not wanted any more.
+                if !reply.is_closed() {
+                    let pic = if self.render.is_none() { self.try_mode(mode, frame) } else { None };
+                    let _ = reply.send(pic);
+                }
             }
             Cmd::GetRecipe(reply) => {
                 let _ = reply.send(self.recipe());
@@ -1905,6 +1907,7 @@ impl Worker {
     // ----------------------------------------------------------- loading
 
     fn clear_source(&mut self) {
+        self.load_id += 1;
         if let Some(mut d) = self.decode.take() {
             d.job.kill();
             let _ = std::fs::remove_file(&d.raw);
@@ -1923,6 +1926,7 @@ impl Worker {
         }
         self.saver.clear();
         let _ = std::fs::remove_dir_all(self.tmp.join("built"));
+        self.try_model = None;
         self.model = None;
         self.playing = false;
         self.build_paused = None;
@@ -1963,8 +1967,13 @@ impl Worker {
                 return;
             }
         }
-        // Removes the old source (and an old camera frame) first.
+        // Removes the old source (and an old camera frame) first. A camera
+        // frame of another size is still the same camera.
+        let (same, id) = (self.camera, self.load_id);
         self.clear_source();
+        if same {
+            self.load_id = id;
+        }
         let path = self.tmp.join("camera.jpg");
         if let Err(e) = std::fs::write(&path, &bytes) {
             return self.fail(format!("saving the camera frame: {e}"));
@@ -2586,18 +2595,9 @@ impl Worker {
 
     fn step(&mut self) {
         self.sync_keys();
-        let len = self.shape_count();
-        // Extra shapes stop at the next keyframe.
-        let next_key = self.tracks.values().filter_map(|t| t.keys.range(len + 1..).next().map(|(at, _)| *at)).min();
-        let s = &self.settings;
-        // "Extra shapes per step" is hidden for now; keyframes cannot set it either.
-        let (mode, alpha, repeat, count) = (s.mode, s.alpha, 0usize, s.count);
         if let Some(m) = &mut self.model {
             let t0 = Instant::now();
-            // Extra shapes stop at the shape count. Cutting shapes afterwards
-            // would lose the picture a "build on" frame started from.
-            let room = count.saturating_sub(m.shapes.len() + 1).min(next_key.map_or(usize::MAX, |at| at - len - 1));
-            m.step(mode, alpha, repeat.min(room));
+            m.step(self.settings.mode, self.settings.alpha, 0);
             self.build_time += t0.elapsed();
             self.dirty_pic = true;
             self.dirty_status = true;
@@ -2778,11 +2778,7 @@ impl Worker {
                     self.advance_clock();
                 }
                 let Source::Video(v) = &self.source else { return };
-                if v.frontier < v.frames.len() {
-                    if !self.building_paused() {
-                        self.build_frontier();
-                    }
-                } else if self.pass2_building() {
+                if v.frontier < v.frames.len() || self.pass2_building() {
                     if !self.building_paused() {
                         self.build_frontier();
                     }
@@ -3146,6 +3142,58 @@ impl Worker {
 
     // ----------------------------------------------------------- publish
 
+    /// Builds a small picture of the open file with few shapes of the kind
+    /// `mode`, with the other settings as they are. The painted area is
+    /// left out. The work itself does not change. Nothing else runs during
+    /// this, so high search settings are cut and the time has a limit.
+    fn try_mode(&mut self, mode: i32, frame: Option<usize>) -> Option<Vec<u8>> {
+        const SIZE: f64 = 128.0;
+        const SHAPES: usize = 80;
+        const TIME: Duration = Duration::from_millis(700);
+        // In "build on" and "reuse" mode the model holds the frame being
+        // built, not the frame on screen.
+        let full = match self.video() {
+            Some(v) => self.read_frame(frame.unwrap_or(v.view)).map_err(|e| eprintln!("small picture: {e}")).ok()?,
+            None => self.model.as_ref()?.target().to_vec(),
+        };
+        let m = self.model.as_ref()?;
+        let k = (SIZE / m.w.max(m.h) as f64).min(1.0);
+        let (w, h) = (((m.w as f64 * k).round() as u32).max(1), ((m.h as f64 * k).round() as u32).max(1));
+        let big = image::RgbaImage::from_raw(m.w as u32, m.h as u32, full)?;
+        let target = image::imageops::resize(&big, w, h, image::imageops::FilterType::Triangle).into_raw();
+        let bg = self.bg_for(&target);
+        let s = &self.settings;
+        let (alpha, count) = (s.alpha, s.count.min(SHAPES));
+        let top = Settings::default();
+        let mut search = s.search();
+        search.chains = search.chains.min(top.chains);
+        search.random = search.random.min(top.random);
+        search.age = search.age.min(top.age);
+        search.k = search.k.min(top.k);
+        // The same model serves all the kinds, one after the other.
+        let same = self.try_model.as_ref().is_some_and(|(t, metric)| t.w == w as i32 && t.h == h as i32 && t.target() == target.as_slice() && *metric == s.metric);
+        let made = match self.try_model.take() {
+            Some((mut t, _)) if same => {
+                t.set_search(search);
+                t.restart(bg, 1);
+                Ok(t)
+            }
+            _ => Model::new(target, w as i32, h as i32, bg, 256, search, 1),
+        };
+        let mut t = made.map_err(|e| eprintln!("small picture: {e}")).ok()?;
+        t.set_constraints(s.constraints());
+        let t0 = Instant::now();
+        for _ in 0..count {
+            t.step(mode, alpha, 0);
+            if t0.elapsed() > TIME {
+                break;
+            }
+        }
+        let pic = jpeg(&load::pixmap_to_rgba(&t.canvas), 80);
+        self.try_model = Some((t, s.metric.clone()));
+        Some(pic)
+    }
+
     fn publish_original(&mut self) {
         if let Some(m) = &self.model {
             let mut img = image::RgbaImage::from_raw(m.w as u32, m.h as u32, m.target().to_vec()).unwrap();
@@ -3252,6 +3300,7 @@ impl Worker {
             "seed": m.map(|_| self.used_seed.to_string()),
             "kind": kind,
             "name": name,
+            "load_id": self.load_id,
             "camera": self.camera,
             "mask_file": self.mask_file.as_ref().map(|f| json!({ "name": f.name, "count": f.count, "invert": self.mask_file_invert })),
             "mask_loading": self.mask_decode.as_ref().map(|d| {

@@ -12,9 +12,10 @@ Double-click "primitive-gui". A small text window opens, and then the
 program opens in your web browser. If the browser does not open, go to
 http://localhost:8640 yourself.
 
-To stop it, close the small text window. It also stops by itself
-10 minutes after you close the last browser tab, unless it is still
-rendering or building.
+To stop it, close the small text window. Closing only the browser tab
+does not stop it: your work is still there when you open
+http://localhost:8640 again. Closing the text window loses work that
+you did not save.
 
 The first time you press Save, Export or Render, the program asks
 which folder to use. Tick "Always use this folder" to stop it asking.

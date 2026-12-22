@@ -12,7 +12,7 @@ A Rust port of Michael Fogleman's [primitive](https://github.com/fogleman/primit
 
 <a href="https://github.com/Leeuum/primitive-gallery/blob/main/images/speed-taxi.mp4"><img src="https://raw.githubusercontent.com/Leeuum/primitive-gallery/main/images/speed-taxi.gif" width="100%" alt="Four copies of a red taxi building up from rectangles: the original program takes 16.37 s and 44.13 s, primitive-gpu takes 1.27 s and 3.07 s"></a>
 
-- **Video.** Scoring on the graphics card makes a whole video practical, not just a single picture. Give the GUI a video or an image sequence and it rebuilds every frame. In "build on" mode each frame adds new shapes over the frame before, so the picture changes smoothly instead of flickering; in "fresh" mode every frame starts empty and the shapes jump around.
+- **Video.** Scoring on the graphics card makes a whole video practical, not just a single picture. Give the GUI a video or an image sequence and it rebuilds every frame. In "build on" mode each frame adds new shapes over the frame before, so the picture changes smoothly instead of flickering; in "fresh" mode every frame starts empty and the shapes jump around; in "reuse" mode each frame keeps the shapes of the frame before that still fit, and adds new ones.
 
   ![A video of a person in the woods, rebuilt from simple shapes](docs/images/video.gif)
 
@@ -47,7 +47,7 @@ Some of these are stylized frames from films and TV shows, shown only to demonst
 
 ## Download
 
-No install needed. Get the file for your computer from the [Releases page](https://github.com/Leeuum/primitive-gpu/releases/latest) (Windows, Mac with Apple Silicon, or Linux), unzip it, and double-click `primitive-gui`. The GUI opens in your browser. Close the small text window to stop it; it also stops by itself 10 minutes after the last browser tab closes (but not while it is still adding shapes or rendering). ffmpeg comes included. The files ending in `no-ffmpeg` are much smaller and leave it out: they work for pictures, and use the ffmpeg on your system for videos, GIFs and HEIC photos. The download has only the GUI; to use the command-line program, build it yourself (see [Building](#building)).
+No install needed. Get the file for your computer from the [Releases page](https://github.com/Leeuum/primitive-gpu/releases/latest) (Windows, Mac with Apple Silicon, or Linux), unzip it, and double-click `primitive-gui`. The GUI opens in your browser. Close the small text window to stop it. Closing only the browser tab does not stop it, so your work is still there when you open the page again. ffmpeg comes included. The files ending in `no-ffmpeg` are much smaller and leave it out: they work for pictures, and use the ffmpeg on your system for videos, GIFs and HEIC photos. The download has only the GUI; to use the command-line program, build it yourself (see [Building](#building)).
 
 The first time, Windows and Mac warn you because the program is not signed:
 
@@ -133,7 +133,7 @@ GPU search tuning:
 | `k` | 64 | nudges each chain tries per GPU round |
 | `seed` | clock | random seed; the same seed and the same `-j` give the same picture |
 | `raster` | gpu | who draws the candidate shapes: `gpu` or `cpu` (the older path) |
-| `search` | gpu | where the search runs: `gpu` also makes and picks the candidates on the GPU (every shape mode, without creative rules), `cpu` makes them on the CPU; the same seed gives a different picture on each |
+| `search` | gpu | where the search runs: `gpu` also makes and picks the candidates on the GPU (every shape mode), `cpu` makes them on the CPU; the same seed gives a different picture on each |
 | `check` | off | also score every candidate exactly on the CPU and report the GPU's error (slow) |
 
 Creative rules for the shapes (all off by default):
@@ -169,6 +169,9 @@ target/release/primitive-gui -lan        # also lets your phone or laptop open t
 By default only this computer can open the page. With `-lan`, any device on the same network can use it, and the program prints the address to open there.
 
 - **Input:** an image, a video, or a folder of pictures (an image sequence). "Open…" browses the home folder of the computer the program runs on, or uploads files from the device you use.
+- **Camera:** use the camera of the device the page is open on as a live picture. Browsers allow this only on `http://localhost` (the computer that runs the program, or another device through an SSH tunnel) or on an https address, so not on the plain address that `-lan` prints. On a phone, a button switches between the front and back camera.
+- **Phone:** with `-lan`, small touch screens get their own layout. Drag left or right on the picture to change a setting, and up or down to pick another one. Zoom with two fingers, and use undo and redo to step through your changes. A strip of small previews shows your picture in each kind of shape. Keyframes can only be made on the computer page.
+- **Snapshots:** look at a slot without changing your work, or right-click it to use its settings again.
 - **Stopping:** stop each picture at a number of shapes, at a match percentage, or at a score. "Fewest shapes" sets a minimum first.
 - **Shape rules:** the command-line rules (direction, size, proportions, grid), plus an area you paint on the picture. Shapes either stay inside it, or the small shapes go there and the rest gets big shapes. "Load mask" uses a black and white video or a folder of pictures instead, so the area can follow something that moves.
 - **Keyframes (still pictures):** click the dot beside a setting or the painted area to set a keyframe at the playhead. Yellow: keyframe on this shape. Green: keyframes elsewhere. Orange: changed but not keyed. Number settings change smoothly between keyframes. Right-click a setting for more options.
@@ -176,7 +179,7 @@ By default only this computer can open the page. With `-lan`, any device on the 
 - **Save files:** a `.primitive` file keeps the settings, keyframes, painted areas and shapes so far, so you can carry on later. It can include the original picture; videos build again from the start. It stores a folder path, so keep it for your own use.
 - **Where files go:** Save, Export and Render each ask for a folder the first time and can remember it. "Download to this device" sends the file to the browser instead, which is handy from a phone.
 - **Recipes:** PNG and SVG exports carry their settings, keyframes and painted areas (no file names). Drop one onto the page to reuse it. Websites and chat apps often strip this data, so send the file itself (for example in a zip).
-- **Videos:** each frame starts fresh or builds on the one before. "Loop video" makes the last frame lead back into the first.
+- **Videos:** each frame starts fresh, builds on the one before, or reuses its shapes. "Loop video" makes the last frame lead back into the first. "Save pictures in the background" makes the "build on" and "reuse" modes faster.
 - **Render:** MP4 or WebM (with the original sound), GIF, or an image sequence. Existing renders are never overwritten.
 
 **Security:** the GUI has no password. By default it listens on this computer only. With `-lan` it listens on all network interfaces, so anyone on your network can use it and see your pictures: use `-lan` only on a network you trust, and never expose its port to the internet. To report a security problem, see [SECURITY.md](SECURITY.md).

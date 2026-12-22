@@ -1,6 +1,6 @@
 [package]
 name = "primitive-gpu"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Reproduce images with geometric primitives, scoring candidate shapes on the GPU"
 license = "MIT"
