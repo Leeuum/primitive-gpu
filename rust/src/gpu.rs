@@ -229,7 +229,7 @@ struct Slot {
     bind_group: wgpu::BindGroup,
     raster_bind_group: wgpu::BindGroup,
     count: usize,
-    pending: Option<wgpu::SubmissionIndex>,
+    pending: bool,
 }
 
 pub const SLOTS: usize = 2;
@@ -447,7 +447,7 @@ impl Gpu {
                     bind_group,
                     raster_bind_group,
                     count: 0,
-                    pending: None,
+                    pending: false,
                 }
             })
             .collect();
@@ -598,7 +598,7 @@ impl Gpu {
     /// offsets index into their concatenation. The chunks are copied into
     /// the GPU upload area in parallel.
     pub fn submit(&mut self, slot: usize, span_chunks: &[Vec<GpuSpan>], descs: &[GpuDesc]) {
-        assert!(self.slots[slot].pending.is_none() && self.slots[slot].count == 0, "slot busy");
+        assert!(!self.slots[slot].pending && self.slots[slot].count == 0, "slot busy");
         if descs.is_empty() {
             return;
         }
@@ -643,14 +643,15 @@ impl Gpu {
             pass.dispatch_workgroups(gx, gy, 1);
         }
         enc.copy_buffer_to_buffer(&sl.results, 0, &sl.readback, 0, result_bytes);
-        sl.pending = Some(self.queue.submit(Some(enc.finish())));
+        self.queue.submit(Some(enc.finish()));
+        sl.pending = true;
         sl.count = descs.len();
     }
 
     /// Start scoring a batch of shape records in `slot` with the GPU-drawing
     /// program. Call `collect` on the same slot to get the results.
     pub fn submit_cands(&mut self, slot: usize, cands: &[GpuCand]) {
-        assert!(self.slots[slot].pending.is_none() && self.slots[slot].count == 0, "slot busy");
+        assert!(!self.slots[slot].pending && self.slots[slot].count == 0, "slot busy");
         if cands.is_empty() {
             return;
         }
@@ -672,14 +673,15 @@ impl Gpu {
             pass.dispatch_workgroups(gx, gy, 1);
         }
         enc.copy_buffer_to_buffer(&sl.results, 0, &sl.readback, 0, result_bytes);
-        sl.pending = Some(self.queue.submit(Some(enc.finish())));
+        self.queue.submit(Some(enc.finish()));
+        sl.pending = true;
         sl.count = cands.len();
     }
 
     /// Wait for the batch in `slot` and return its results.
     pub fn collect(&mut self, slot: usize) -> Vec<GpuResult> {
         let sl = &mut self.slots[slot];
-        if sl.pending.take().is_none() {
+        if !std::mem::take(&mut sl.pending) {
             return Vec::new();
         };
         let bytes = (sl.count * std::mem::size_of::<GpuResult>()) as u64;
